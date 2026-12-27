@@ -959,6 +959,22 @@ class TestAllocation < Test::Unit::TestCase
         check_allocations(#{array} + 1, 0, "splat(1, 2)")
       RUBY
     end
+
+    def test_anonymous_splat_and_anonymous_keyword_splat_parameters
+      # Only compiled this way from prism
+      omit unless RubyVM::InstructionSequence.compile("").to_a[4][:parser] == :prism
+      check_allocations(<<~RUBY)
+        extend(Module.new{def keyword(x = 1, a: 1) end})
+        extend(Module.new{def keyword(*, **) super end})
+
+        check_allocations(0, 0, "keyword(1)")
+        check_allocations(0, 0, "keyword(*array1)")
+        check_allocations(0, 0, "keyword(1, a: 2)")
+        check_allocations(0, 0, "keyword(*array1, a: 2)")
+        check_allocations(0, 0, "keyword(**hash1)")
+        check_allocations(0, 0, "keyword(1, a: 2, &block)")
+      RUBY
+    end
   end
 
   class ProcCall < MethodCall

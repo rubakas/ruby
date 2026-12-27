@@ -4523,7 +4523,10 @@ rb_iseq_parameters(const rb_iseq_t *iseq, int is_proc)
         CONST_ID(block, "block");
         rb_ary_push(args, rb_ary_new_from_args(2, ID2SYM(rest), ID2SYM(idMULT)));
         rb_ary_push(args, rb_ary_new_from_args(2, ID2SYM(keyrest), ID2SYM(idPow)));
-        rb_ary_push(args, rb_ary_new_from_args(2, ID2SYM(block), ID2SYM(idAnd)));
+        // `def foo(*, **) = super` does not have [:block, :&]
+        if (PARAM_ID(iseq_param_size(body) - 1) == idDot3) {
+            rb_ary_push(args, rb_ary_new_from_args(2, ID2SYM(block), ID2SYM(idAnd)));
+        }
     }
 
     if (is_proc) {

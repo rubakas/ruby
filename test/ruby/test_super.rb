@@ -1230,4 +1230,64 @@ class TestSuper < Test::Unit::TestCase
     5.times { assert_equal(expected, child.new.foo(1, k: 2)) }
     5.times { assert_equal([[1, 2]] * 3, child.new.foo(*[1, 2])) }
   end
+
+  def test_super_with_anonymous_rest_and_keyword_rest
+    parent = Class.new do
+      def all(*a, **kw, &b) = [a, kw, b&.call]
+      def keyword(a, k: 0) = [a, k]
+      def positional(a, b = :none) = [a, b]
+      def changed(*a, **kw) = [a << :changed, kw.merge!(size: kw.size)]
+    end
+    child = Class.new(parent) do
+      def all(*, **) = super
+      def keyword(*, **) = super
+      def positional(*, **) = super
+      def changed(*, **) = [super, super]
+    end
+
+    obj = child.new
+    array = [1, 2]
+    hash = {k: 3}
+    flagged = [1, Hash.ruby2_keywords_hash({k: 2})]
+    # Enough for the JITs, when enabled
+    50.times do
+      assert_equal([[], {}, nil], obj.all)
+      assert_equal([[1], {k: 2}, :block], obj.all(1, k: 2) { :block })
+      assert_equal([[0, 1, 2, 4], {k: 3, j: 5}, nil], obj.all(0, *array, 4, **hash, j: 5))
+      assert_equal([[1], {k: 2}, nil], obj.all(*flagged))
+      assert_equal([[1, {k: 3}], {}, nil], obj.all(1, hash))
+      assert_equal([1, 2], obj.keyword(1, k: 2))
+      assert_raise(ArgumentError) { obj.keyword(1, j: 2) }
+      assert_raise(ArgumentError) { obj.keyword(k: 2) }
+      assert_equal([1, {k: 2}], obj.positional(1, k: 2))
+      assert_equal([{k: 2}, :none], obj.positional(k: 2))
+      assert_equal([1, :none], obj.positional(1, **{}))
+
+      # Neither call may see what the other one did
+      assert_equal([[[1, 2, 3, :changed], {k: 3, j: 4, size: 2}]] * 2, obj.changed(*array, 3, **hash, j: 4))
+      assert_equal([[[1, 2, :changed], {k: 3, size: 1}]] * 2, obj.changed(*array, **hash))
+    end
+    assert_equal([1, 2], array)
+    assert_equal({k: 3}, hash)
+
+    assert_equal([[:rest, :*], [:keyrest, :**]], obj.method(:all).parameters)
+    assert_equal(-1, obj.method(:all).arity)
+  end
+
+  def test_super_with_anonymous_rest_and_keyword_rest_read_later
+    parent = Class.new { def foo(*a, **kw) = [a, kw] }
+    obj = Class.new(parent) do
+      def foo(*, **)
+        [binding.eval("[[*], {**}]"), [0].flat_map { super }, super]
+      end
+    end.new
+    flagged = [1, Hash.ruby2_keywords_hash({k: 2})]
+    5.times do
+      assert_equal([[[], {}]] * 3, obj.foo)
+      assert_equal([[[1], {k: 2}]] * 3, obj.foo(1, k: 2))
+      assert_equal([[[0, 1, 2], {k: 2}]] * 3, obj.foo(0, *[1, 2], **{k: 2}))
+      assert_equal([[[1], {k: 2}]] * 3, obj.foo(*flagged))
+    end
+    assert_false(Hash.ruby2_keywords_hash?(obj.foo(*flagged)[0][1]))
+  end
 end

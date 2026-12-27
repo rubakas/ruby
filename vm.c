@@ -4748,10 +4748,11 @@ core_hash_merge(VALUE hash, long argc, const VALUE *argv, bool dup)
     return rb_hash_merge2_bulk(hash, argc, argv, dup);
 }
 
-/* The `*` of a `def foo(*) = super` method, for code that is evaluated with a binding of
- * it. Its frame has the arguments and a CI instead; see vm_call_iseq_fwd_setup(). */
+/* The `*` or `**` of a `def foo(*) = super` or `def foo(*, **) = super` method, for code
+ * that is evaluated with a binding of it. Its frame has the arguments and a CI instead; see
+ * vm_call_iseq_fwd_setup(). */
 static VALUE
-m_core_forwarded_rest(VALUE self)
+core_forwarded_param(bool kwrest)
 {
     const rb_control_frame_t *cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(GET_EC()->cfp);
     const VALUE *lep = VM_CF_LEP(cfp);
@@ -4760,10 +4761,66 @@ m_core_forwarded_rest(VALUE self)
     const struct rb_iseq_constant_body *body = ISEQ_BODY(VM_ENV_ENVVAL_PTR(lep)->iseq);
     const VALUE *ci_local = lep - (VM_ENV_DATA_SIZE - 1) - (body->local_table_size - iseq_param_size(body) + 1);
     CALL_INFO ci = (CALL_INFO)*ci_local;
-    const VALUE *argv = ci_local - vm_ci_argc(ci);
+    const unsigned int flag = vm_ci_flag(ci);
+    int argc = vm_ci_argc(ci);
+    const VALUE *argv = ci_local - argc;
 
-    if (vm_ci_flag(ci) & VM_CALL_ARGS_SPLAT) return argv[0];
-    return rb_ary_new_from_values(vm_ci_argc(ci), argv);
+    if (iseq_param_flags(body).has_rest) {
+        // Just `*`, and keywords are in a Hash already
+        VM_ASSERT(!kwrest);
+        if (flag & VM_CALL_ARGS_SPLAT) return argv[0];
+        return rb_ary_new_from_values(argc, argv);
+    }
+
+    VALUE keywords = Qnil;
+    if (flag & VM_CALL_KWARG) {
+        const struct rb_callinfo_kwarg *kw_arg = vm_ci_kwarg(ci);
+        argc -= kw_arg->keyword_len;
+        if (kwrest) {
+            keywords = rb_hash_new_capa(kw_arg->keyword_len);
+            for (int i = 0; i < kw_arg->keyword_len; i++) {
+                rb_hash_aset(keywords, kw_arg->keywords[i], argv[argc + i]);
+            }
+        }
+    }
+    else if (flag & VM_CALL_KW_SPLAT) {
+        argc--;
+        if (kwrest && !NIL_P(argv[argc])) keywords = rb_hash_dup(rb_to_hash_type(argv[argc]));
+    }
+
+    VALUE rest = Qnil;
+    if (flag & VM_CALL_ARGS_SPLAT) {
+        argc--;
+        rest = rb_ary_new_from_values(argc, argv);
+        rb_ary_concat(rest, rb_to_array_type(argv[argc]));
+
+        if (!(flag & (VM_CALL_KWARG | VM_CALL_KW_SPLAT)) && RARRAY_LEN(rest) > 0) {
+            VALUE last = RARRAY_AREF(rest, RARRAY_LEN(rest) - 1);
+            if (RB_TYPE_P(last, T_HASH) && FL_TEST_RAW(last, RHASH_PASS_AS_KEYWORDS)) {
+                rb_ary_pop(rest);
+                keywords = rb_hash_dup(last);
+                FL_UNSET_RAW(keywords, RHASH_PASS_AS_KEYWORDS);
+            }
+        }
+    }
+    else if (!kwrest) {
+        rest = rb_ary_new_from_values(argc, argv);
+    }
+
+    if (!kwrest) return rest;
+    return NIL_P(keywords) ? rb_hash_new() : keywords;
+}
+
+static VALUE
+m_core_forwarded_rest(VALUE self)
+{
+    return core_forwarded_param(false);
+}
+
+static VALUE
+m_core_forwarded_kwrest(VALUE self)
+{
+    return core_forwarded_param(true);
 }
 
 static VALUE
@@ -5032,6 +5089,7 @@ Init_VM(void)
     rb_define_method_id(klass, id_core_set_postexe, m_core_set_postexe, 0);
     rb_define_method_id(klass, id_core_iseq_path, m_core_iseq_path, 1);
     rb_define_method_id(klass, id_core_forwarded_rest, m_core_forwarded_rest, 0);
+    rb_define_method_id(klass, id_core_forwarded_kwrest, m_core_forwarded_kwrest, 0);
     rb_define_method_id(klass, id_core_hash_merge_ptr, m_core_hash_merge_ptr, -1);
     rb_define_method_id(klass, id_core_hash_merge_bang_ptr, m_core_hash_merge_bang_ptr, -1);
     rb_define_method_id(klass, id_core_hash_merge_kwd, m_core_hash_merge_kwd, 2);

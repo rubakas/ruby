@@ -5794,6 +5794,24 @@ impl Function {
                 let recv = self.guard_send_receiver(block, &send);
                 Ok(self.push_insn(block, Insn::InvokeProc { recv, args: send.args.clone(), state }))
             }
+            // blk.nil? and !blk on the block param proxy ask about the Proc and do not call the
+            // block. They are false as long as Proc inherits the C functions.
+            (OptimizedMethodType::BlockCall, &[]) if mid == ID!(not) || mid == ID!(nil_p) => {
+                unsafe extern "C" {
+                    fn rb_obj_not(obj: VALUE) -> VALUE;
+                    fn rb_false(obj: VALUE) -> VALUE;
+                }
+                if unspecializable_call_type(flags) {
+                    self.count_complex_call_features(block, insn_id, flags, state);
+                    return Err(ComplexArgPass);
+                }
+                let cfunc = if mid == ID!(not) { rb_obj_not as *mut c_void } else { rb_false as *mut c_void };
+                if !self.assume_expected_cfunc(block, unsafe { rb_cProc }, mid, cfunc, state) {
+                    return Err(SendNotOptimizedMethodTypeOptimized(opt_type));
+                }
+                self.guard_send_receiver(block, &send);
+                Ok(self.push_insn(block, Insn::Const { val: Const::Value(Qfalse) }))
+            }
             (OptimizedMethodType::StructAref, &[]) | (OptimizedMethodType::StructAset, &[_]) => {
                 // A keyword argument is passed to the setter as a Hash, as for attr_writer
                 if unspecializable_call_type(flags) || flags & VM_CALL_KWARG != 0 {

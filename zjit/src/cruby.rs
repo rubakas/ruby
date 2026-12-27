@@ -1895,6 +1895,8 @@ pub(crate) mod ids {
         name: div                content: b"/"
         name: modulo             content: b"%"
         name: neq                content: b"!="
+        name: not                content: b"!"
+        name: nil_p              content: b"nil?"
         name: lt                 content: b"<"
         name: le                 content: b"<="
         name: gt                 content: b">"

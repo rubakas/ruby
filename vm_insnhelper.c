@@ -5085,6 +5085,18 @@ vm_call_opt_block_call(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, 
 
     enum ruby_basic_operators bop;
     switch (vm_ci_mid(ci)) {
+      case idNot:
+      case idNilP:
+        /* These ask about the Proc and do not call the block. Proc inherits them, so
+         * defining them in Proc redefines no basic operation; look them up instead. */
+        calling->cc = rb_vm_search_method_slowpath(ci, rb_cProc);
+        if (calling->argc == 0 &&
+            check_cfunc(vm_cc_cme(calling->cc), vm_ci_mid(ci) == idNot ? rb_obj_not : rb_false)) {
+            reg_cfp->sp -= 1;
+            return Qfalse;
+        }
+        calling->recv = rb_vm_bh_to_procval(ec, block_handler);
+        return vm_call_general(ec, reg_cfp, calling);
       case idAREF:  bop = BOP_AREF;  break;
       case idYield: bop = BOP_YIELD; break;
       case idEqq:   bop = BOP_EQQ;   break;

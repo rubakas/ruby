@@ -3479,6 +3479,23 @@ fn test_send_proc_subclass_block_arg_falls_back() {
 }
 
 #[test]
+fn test_block_param_proxy_not_and_nil_p() {
+    eval("
+        def test(&block) = [!block, block.nil?]
+        6.times { test; test {} }
+    ");
+    assert_snapshot!(inspect("[test, test {}, test(&:to_s), test(&-> {})]"),
+        @"[[true, true], [false, false], [false, false], [false, false]]");
+    eval("
+        class Proc
+          def ! = [:not, call]
+          def nil? = [:nil, call]
+        end
+    ");
+    assert_snapshot!(inspect("[test, test { 1 }]"), @"[[true, true], [[:not, 1], [:nil, 1]]]");
+}
+
+#[test]
 fn test_forward_block_param_proxy() {
     eval("
         def yielder(x) = yield(x) + (block_given? ? 10 : 0)

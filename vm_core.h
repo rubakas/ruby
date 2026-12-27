@@ -519,6 +519,7 @@ struct rb_iseq_param_flags {
     bool use_block: 1;
     bool forwardable: 1;
     bool accepts_no_block: 1;
+    bool anon_unread: 1; /* nothing reads those of * and ** that are anonymous */
 };
 STATIC_ASSERT(sizeof_iseq_param_flags, sizeof(struct rb_iseq_param_flags) == sizeof(uint16_t));
 

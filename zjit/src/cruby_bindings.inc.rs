@@ -1173,6 +1173,39 @@ impl rb_iseq_param_flags {
         }
     }
     #[inline]
+    pub fn anon_unread(&self) -> bool {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get(15usize, 1u8) as u8) }
+    }
+    #[inline]
+    pub fn set_anon_unread(&mut self, val: bool) {
+        unsafe {
+            let val: u8 = ::std::mem::transmute(val);
+            self._bitfield_1.set(15usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn anon_unread_raw(this: *const Self) -> bool {
+        unsafe {
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 2usize]>>::raw_get(
+                ::std::ptr::addr_of!((*this)._bitfield_1),
+                15usize,
+                1u8,
+            ) as u8)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_anon_unread_raw(this: *mut Self, val: bool) {
+        unsafe {
+            let val: u8 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 2usize]>>::raw_set(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                15usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
     pub fn new_bitfield_1(
         has_lead: bool,
         has_opt: bool,
@@ -1189,6 +1222,7 @@ impl rb_iseq_param_flags {
         use_block: bool,
         forwardable: bool,
         accepts_no_block: bool,
+        anon_unread: bool,
     ) -> __BindgenBitfieldUnit<[u8; 2usize]> {
         let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 2usize]> = Default::default();
         __bindgen_bitfield_unit.set(0usize, 1u8, {
@@ -1250,6 +1284,10 @@ impl rb_iseq_param_flags {
         __bindgen_bitfield_unit.set(14usize, 1u8, {
             let accepts_no_block: u8 = unsafe { ::std::mem::transmute(accepts_no_block) };
             accepts_no_block as u64
+        });
+        __bindgen_bitfield_unit.set(15usize, 1u8, {
+            let anon_unread: u8 = unsafe { ::std::mem::transmute(anon_unread) };
+            anon_unread as u64
         });
         __bindgen_bitfield_unit
     }
@@ -2337,6 +2375,7 @@ unsafe extern "C" {
         id: ID,
         valp: *mut VALUE,
     ) -> ::std::os::raw::c_int;
+    pub static mut rb_cArray_empty_frozen: VALUE;
     pub fn rb_ary_tmp_new_from_values(arg1: VALUE, arg2: rb_len_t, arg3: *const VALUE) -> VALUE;
     pub fn rb_ec_ary_new_from_values(
         ec: *mut rb_execution_context_struct,

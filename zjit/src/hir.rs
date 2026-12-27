@@ -4884,7 +4884,12 @@ impl Function {
         let mut packed_args = args;
         let mut rest_elements = packed_args.split_off(rest_start);
         let suffix = rest_elements.split_off(rest_end - rest_start);
-        packed_args.push(SendDirectArg::RestArray(rest_elements));
+        packed_args.push(if params.flags.anon_rest() && params.flags.anon_unread() {
+            // The callee doesn't read its anonymous rest parameter. Don't create it.
+            SendDirectArg::Constant(unsafe { rb_cArray_empty_frozen })
+        } else {
+            SendDirectArg::RestArray(rest_elements)
+        });
         packed_args.extend(suffix);
 
         Ok((packed_args, jit_entry_idx))

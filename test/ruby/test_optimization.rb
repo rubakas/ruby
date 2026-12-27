@@ -1254,6 +1254,159 @@ class TestRubyOptimization < Test::Unit::TestCase
     END
   end
 
+  def test_unread_anonymous_parameters_should_not_create_objects
+    assert_separately [], <<-'END'
+      def rest(*) = nil
+      def lead_rest(a, b = 2, *) = b
+      def kwrest(**) = nil
+      def key_kwrest(k: 1, **) = k
+      def both(*, **) = nil
+      def allocated
+        yield
+        before = GC.stat(:total_allocated_objects)
+        yield
+        GC.stat(:total_allocated_objects) - before
+      end
+      GC.disable
+
+      base = allocated { 100.times { } }
+      assert_equal(base, allocated { 100.times { rest(1, 2) } })
+      assert_equal(base, allocated { 100.times { lead_rest(1, 2, 3, 4) } })
+      assert_equal(base, allocated { 100.times { kwrest(a: 1, b: 2) } })
+      assert_equal(base, allocated { 100.times { key_kwrest(a: 1, k: 2, b: 3) } })
+      assert_equal(base, allocated { 100.times { both(1, 2, a: 1) } })
+    END
+  end
+
+  def test_unread_anonymous_parameters
+    assert_separately [], <<-'END'
+      def opt(a, b = a + 1, *) = [a, b]
+      def post(a, *, z) = [a, z]
+      def opt_post(a, b = 2, *, y, z) = [a, b, y, z]
+      def key(a, *, k: a, **) = [a, k]
+      def kwrest(a, **) = a
+      def rest(*) = :rest
+      def named_rest(*args, **) = args
+      def named_kwrest(*, **opts) = opts
+      ruby2_keywords def r2k(*) = :r2k
+
+      30.times do
+        assert_equal([1, 2], opt(1))
+        assert_equal([1, 5], opt(1, 5))
+        assert_equal([1, 5], opt(1, 5, 6, 7))
+        ary = [1, 5, 6, 7]
+        assert_equal([1, 5], opt(*ary))
+        assert_equal([0, 1], opt(0, *ary))
+        assert_equal([1, 7], post(*ary))
+        assert_equal([1, 9], post(1, 2, 3, 9))
+        assert_equal([1, 2], post(1, 2))
+        assert_equal([1, 2, 3, 4], opt_post(1, 3, 4))
+        assert_equal([1, 5, 6, 7], opt_post(*ary))
+        assert_equal([1, 2, 8, 9], opt_post(1, 2, 3, 4, 8, 9))
+        assert_equal([1, 1], key(1, 2, 3))
+        assert_equal([1, 4], key(1, 2, z: 3, k: 4, y: 5))
+        hash = {z: 3, k: 4}
+        assert_equal([1, 4], key(*ary, **hash))
+        assert_equal(1, kwrest(1, a: 1, b: 2))
+        assert_equal(1, kwrest(1, **hash))
+        assert_equal([1, 2], named_rest(1, 2))
+        assert_equal([1, 2], named_rest(1, 2, a: 3))
+        assert_equal([1, 5, 6, 7], named_rest(*ary))
+        assert_equal({a: 3}, named_kwrest(1, 2, a: 3))
+        assert_equal(:rest, rest(1, a: 1))
+        assert_equal(:rest, rest(*ary, **hash))
+        assert_equal(:r2k, r2k(1, a: 1))
+        assert_equal([[1, 5, 6, 7], {z: 3, k: 4}], [ary, hash])
+      end
+      assert_raise(ArgumentError) { opt }
+      assert_raise(ArgumentError) { post(1) }
+      assert_raise(ArgumentError) { kwrest(1, 2) }
+      assert_raise(ArgumentError) { kwrest(a: 1) }
+      assert_equal([[:rest, :*]], method(:rest).parameters)
+      assert_equal([[:req, :a], [:keyrest, :**]], method(:kwrest).parameters)
+      assert_equal(-1, method(:rest).arity)
+    END
+  end
+
+  def test_anonymous_parameters_are_kept_if_read
+    assert_separately [], <<-'END'
+      def got(*a, **k) = [a, k]
+      class Parent
+        def m(*a, **k) = [a, k]
+        %i[in_block in_ensure in_default].each { |name| alias_method(name, :m) }
+      end
+      class Child < Parent
+        def m(*, **) = super
+        def in_block(*, **) = [1].map { [2].map { super(*, **) } }.dig(0, 0)
+        def in_ensure(*, **)
+          raise
+        rescue
+          super
+        end
+        def in_default(*, k: super(*), **) = k
+      end
+      def splat(*) = [*]
+      def rest(*) = got(*)
+      def kwrest(**) = got(**)
+      def hash(**) = {a: 0, **}
+      def lead(a, *, **) = got(a, *, **)
+      def dots(a, ...) = got(a, ...)
+      def in_once(*) = 2.times.map { splat(*) }
+      def with_eval(*, **) = eval("got(*, **)")
+      def with_eval_in_block(*) = [1].map { eval("got(*)") }[0]
+      def with_binding(*, **) = binding
+      def with_instance_eval(*) = "x".instance_eval("splat(*)")
+      def in_default(a = binding, *) = a
+
+      30.times do
+        assert_equal([[1, 2], {a: 3}], Child.new.m(1, 2, a: 3))
+        assert_equal([[1, 2], {a: 3}], Child.new.in_ensure(1, 2, a: 3))
+        assert_equal([[1, 2], {}], Child.new.in_default(1, 2, a: 3))
+        assert_equal([1, 2], splat(1, 2))
+        assert_equal([[1, 2], {}], rest(1, 2))
+        assert_equal([[], {a: 3}], kwrest(a: 3))
+        assert_equal({a: 0, b: 1}, hash(b: 1))
+        assert_equal([[1, 2], {a: 3}], lead(1, 2, a: 3))
+        assert_equal([[1, 2], {a: 3}], dots(1, 2, a: 3))
+        assert_equal([[1, 2], [1, 2]], in_once(1, 2))
+        assert_equal([[1, 2], {a: 3}], with_eval(1, 2, a: 3))
+        assert_equal([[1, 2], {}], with_eval_in_block(1, 2))
+        assert_equal([[1, 2], {a: 3}], with_binding(1, 2, a: 3).eval("got(*, **)"))
+        assert_equal([1, 2], with_binding(1, 2).eval("[*]"))
+        assert_equal([], in_default.eval("[*]"))
+      end
+    END
+  end
+
+  def test_unread_anonymous_parameters_in_binding
+    assert_separately [], <<-'END'
+      def unread(a, *, **) = a
+      b = nil
+      TracePoint.new(:call) { |tp| b = tp.binding }.enable(target: method(:unread)) { unread(1, 2, k: 3) }
+      assert_equal(1, b.local_variable_get(:a))
+      assert_equal([:a], b.local_variables)
+      # There must be an error, and not no arguments, but only when they are read
+      assert_raise_with_message(RuntimeError, /parameter \* was not kept/) { b.eval("p(*)") }
+      assert_raise_with_message(RuntimeError, /parameter \* was not kept/) { b.eval("[0, *]") }
+      assert_raise_with_message(RuntimeError, /parameter \*\* was not kept/) { b.eval("p(**)") }
+      assert_raise_with_message(RuntimeError, /parameter \*\* was not kept/) { b.eval("{a: 1, **}") }
+      pr = b.eval("proc { |read| read ? [*] : :unread }")
+      assert_equal(:unread, pr.call(false))
+      assert_raise_with_message(RuntimeError, /parameter \* was not kept/) { pr.call(true) }
+      assert_equal(:rescued, b.eval("begin; p(*); rescue; :rescued; end"))
+      assert_equal(2, b.eval("a + 1"))
+    END
+  end
+
+  def test_unread_anonymous_parameters_in_binary
+    assert_separately [], <<-'END'
+      src = "def unread(a, *, **) = a; def read(a, *, **) = [a, *, {**}]"
+      RubyVM::InstructionSequence.load_from_binary(RubyVM::InstructionSequence.compile(src).to_binary).eval
+      assert_equal(1, unread(1, 2, k: 3))
+      assert_equal([1, 2, {k: 3}], read(1, 2, k: 3))
+    END
+  end
+
   def test_peephole_optimization_without_trace
     assert_ruby_status [], <<-END
       RubyVM::InstructionSequence.compile_option = {trace_instruction: false}

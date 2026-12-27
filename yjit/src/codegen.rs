@@ -8110,26 +8110,33 @@ fn gen_send_iseq(
             assert!(argc >= required_num);
             let n = (argc - required_num - opts_filled) as u32;
             argc = required_num + opts_filled;
-            // If n is 0, then elts is never going to be read, so we can just pass null
-            let values_ptr = if n == 0 {
-                Opnd::UImm(0)
+            if unsafe { rb_get_iseq_flags_anon_rest(iseq) && rb_get_iseq_flags_anon_unread(iseq) } {
+                // The callee doesn't read its anonymous rest parameter. Don't create it.
+                asm.stack_pop(n.as_usize());
+
+                asm.load(unsafe { rb_cArray_empty_frozen }.into())
             } else {
-                asm_comment!(asm, "load pointer to array elements");
-                let values_opnd = asm.ctx.sp_opnd(-(n as i32));
-                asm.lea(values_opnd)
-            };
+                // If n is 0, then elts is never going to be read, so we can just pass null
+                let values_ptr = if n == 0 {
+                    Opnd::UImm(0)
+                } else {
+                    asm_comment!(asm, "load pointer to array elements");
+                    let values_opnd = asm.ctx.sp_opnd(-(n as i32));
+                    asm.lea(values_opnd)
+                };
 
-            let new_ary = asm.ccall(
-                rb_ec_ary_new_from_values as *const u8,
-                vec![
-                    EC,
-                    Opnd::UImm(n.into()),
-                    values_ptr
-                ]
-            );
-            asm.stack_pop(n.as_usize());
+                let new_ary = asm.ccall(
+                    rb_ec_ary_new_from_values as *const u8,
+                    vec![
+                        EC,
+                        Opnd::UImm(n.into()),
+                        values_ptr
+                    ]
+                );
+                asm.stack_pop(n.as_usize());
 
-            new_ary
+                new_ary
+            }
         };
 
         // Find where to put the rest parameter array
@@ -8647,10 +8654,12 @@ fn gen_iseq_kw_call(
             }
         }
 
-        let (kwrest, kwrest_type) = if rest_mask == 0 && anon_kwrest {
+        let unread_kwrest = unsafe { rb_get_iseq_flags_anon_kwrest(iseq) && rb_get_iseq_flags_anon_unread(iseq) };
+        let (kwrest, kwrest_type) = if (rest_mask == 0 && anon_kwrest) || unread_kwrest {
             // In case the kwrest hash should be empty and is anonymous in the callee,
             // we can pass nil instead of allocating. Anonymous kwrest can only be
             // delegated, and nil is the same as an empty hash when delegating.
+            // It doesn't matter what we pass if the callee doesn't read it.
             (Qnil.into(), Type::Nil)
         } else {
             // Save PC and SP before allocating

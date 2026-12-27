@@ -351,6 +351,18 @@ rb_get_iseq_flags_anon_kwrest(const rb_iseq_t *iseq)
 }
 
 bool
+rb_get_iseq_flags_anon_rest(const rb_iseq_t *iseq)
+{
+    return iseq_param_flags(ISEQ_BODY(iseq)).anon_rest;
+}
+
+bool
+rb_get_iseq_flags_anon_unread(const rb_iseq_t *iseq)
+{
+    return iseq_param_flags(ISEQ_BODY(iseq)).anon_unread;
+}
+
+bool
 rb_get_iseq_flags_has_rest(const rb_iseq_t *iseq)
 {
     return iseq_param_flags(ISEQ_BODY(iseq)).has_rest;

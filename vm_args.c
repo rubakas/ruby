@@ -408,7 +408,9 @@ args_setup_kw_parameters(rb_execution_context_t *const ec, const rb_iseq_t *cons
 
     if (iseq_param_flags(ISEQ_BODY(iseq)).has_kwrest) {
         const int rest_hash_index = key_num + 1;
-        locals[rest_hash_index] = make_rest_kw_hash(passed_keywords, passed_keyword_len, passed_values);
+        const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(iseq));
+        locals[rest_hash_index] = flags.anon_kwrest && flags.anon_unread ? Qnil :
+            make_rest_kw_hash(passed_keywords, passed_keyword_len, passed_values);
     }
     else {
         if (found != passed_keyword_len) {
@@ -689,6 +691,13 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
             given_argc -= kw_len;
             MEMCPY(args->kw_argv, locals + args->argc, VALUE, kw_len);
         }
+        else if (flags.anon_kwrest && flags.anon_unread) {
+            /* def f(**) that does not use ** */
+            args->kw_argv = NULL;
+            args->argc -= args->kw_arg->keyword_len;
+            given_argc = args->argc;
+            kw_flag = 0;
+        }
         else {
             args->kw_argv = NULL;
             given_argc = args_kw_argv_to_hash(args);
@@ -910,7 +919,8 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
         args_setup_lead_parameters(args, iseq_param_lead_num(ISEQ_BODY(iseq)), locals + 0);
     }
 
-    if (flags.has_rest || flags.has_post){
+    const bool skip_rest = flags.anon_rest && flags.anon_unread && !flags.has_post;
+    if ((flags.has_rest && !skip_rest) || flags.has_post) {
         args_copy(args);
     }
 
@@ -925,7 +935,7 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
 
     if (flags.has_rest) {
         VALUE *const rest_local = locals + iseq_param_rest_start(ISEQ_BODY(iseq));
-        if (UNLIKELY(flags.anon_rest && args->argc == 0 && !args->rest && !flags.has_post)) {
+        if (UNLIKELY(skip_rest || (flags.anon_rest && args->argc == 0 && !args->rest && !flags.has_post))) {
             *rest_local = args->rest = rb_cArray_empty_frozen;
             args->rest_index = 0;
         }

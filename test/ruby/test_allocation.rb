@@ -547,7 +547,8 @@ class TestAllocation < Test::Unit::TestCase
     def test_anonymous_splat_parameter
       only_block = block.empty? ? block : block[2..]
       check_allocations(<<~RUBY)
-        def self.anon_splat(*#{block}); end
+        # The parameter is not created unless something may read it
+        def self.anon_splat(*#{block}); binding unless self; end
 
         check_allocations(1, 1, "anon_splat(1, a: 2#{block})")
         check_allocations(1, 1, "anon_splat(1, *empty_array, a: 2#{block})")
@@ -600,7 +601,8 @@ class TestAllocation < Test::Unit::TestCase
     def test_anonymous_splat_and_anonymous_keyword_splat_parameters
       only_block = block.empty? ? block : block[2..]
       check_allocations(<<~RUBY)
-        def self.anon_splat_and_anon_keyword_splat(*, **#{block}); end
+        # The parameters are not created unless something may read them
+        def self.anon_splat_and_anon_keyword_splat(*, **#{block}); binding unless self; end
 
         check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, a: 2#{block})")
         check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2#{block})")

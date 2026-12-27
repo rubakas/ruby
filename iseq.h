@@ -288,6 +288,7 @@ struct iseq_compile_data {
     const struct rb_builtin_function *builtin_function_table;
     const NODE *root_node;
     bool catch_except_p; // If a frame of this ISeq may catch exception, set true.
+    bool anon_param_read; // If the anonymous * or ** of this method may be read, set true.
 #if OPT_SUPPORT_JOKE
     st_table *labels_table;
 #endif

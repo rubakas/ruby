@@ -84,6 +84,8 @@ typedef struct {
 static void
 pm_iseq_add_getlocal(rb_iseq_t *iseq, LINK_ANCHOR *const seq, int line, int node_id, int idx, int level)
 {
+    if (iseq_read_anon_param(iseq, seq, line, node_id, idx, level)) return;
+
     if (iseq_local_block_param_p(iseq, idx, level)) {
         ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_body(iseq, line, node_id, BIN(getblockparam), 2, INT2FIX((idx) + VM_ENV_DATA_SIZE - 1), INT2FIX(level)));
     }

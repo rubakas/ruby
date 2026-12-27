@@ -4192,6 +4192,20 @@ assert_equal 'foo', %q{
   foo { "foo" }
 }
 
+# An unread anonymous * or ** is not created, but a named one next to it is
+assert_equal '[[[1, 2], {k: 2}, [1, [2, 3], 1], 1, 4, nil]]', %q{
+  def rest(*args, **) = args
+  def kwrest(*, **opts) = opts
+  def key(x, *args, k: 1, **) = [x, args, k]
+  def unread_rest(x, *) = x
+  def unread_kwrest(k: 1, **) = k
+  def unread(*, **) = nil
+
+  30.times.map {
+    [rest(1, 2), kwrest(1, k: 2), key(1, 2, 3), unread_rest(1, 2, 3), unread_kwrest(z: 3, k: 4), unread(1, a: 2)]
+  }.uniq
+}
+
 # getblockparamproxy in a non-main Ractor, guarding on the proxy's singleton class
 assert_equal 'ok', %q{
   def instrument(&block)

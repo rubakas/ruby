@@ -1572,6 +1572,13 @@ new_callinfo(rb_iseq_t *iseq, ID mid, int argc, unsigned int flag, struct rb_cal
         flag |= VM_CALL_ARGS_SIMPLE;
     }
 
+    if (mid == rb_intern("binding") || mid == rb_intern("eval") || mid == rb_intern("instance_eval") ||
+        mid == rb_intern("class_eval") || mid == rb_intern("module_eval")) {
+        // Code that is compiled later may read them.
+        const rb_iseq_t *local_iseq = ISEQ_LOCAL(iseq);
+        if (ISEQ_COMPILE_DATA(local_iseq)) ISEQ_COMPILE_DATA(local_iseq)->anon_param_read = true;
+    }
+
     ISEQ_COMPILE_DATA(iseq)->ci_size++;
     const struct rb_callinfo *ci = vm_ci_new(mid, flag, argc, kw_arg);
     RB_OBJ_WRITTEN(iseq, Qundef, ci);
@@ -1745,6 +1752,12 @@ iseq_setup_insn(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
         return COMPILE_NG;
 
     /* debugs("[compile step 2] (iseq_array_to_linkedlist)\n"); */
+
+    const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(iseq));
+    if (ISEQ_BODY(iseq)->type == ISEQ_TYPE_METHOD && (flags.anon_rest || flags.anon_kwrest) &&
+        !ISEQ_COMPILE_DATA(iseq)->anon_param_read) {
+        iseq_param_flags_ptr(ISEQ_BODY(iseq))->anon_unread = true;
+    }
 
     if (compile_debug > 5)
         dump_disasm_list(FIRST_ELEMENT(anchor));
@@ -1990,9 +2003,45 @@ iseq_set_parameters_lvar_state(const rb_iseq_t *iseq)
     return COMPILE_OK;
 }
 
+/* Note that the anonymous * or ** of a method is read. A method that reads neither gets
+ * anon_unread when it is compiled, and its callers do not create them.
+ *
+ * Code that is compiled later can still read them with a binding that the method did not
+ * make itself, such as that of a debugger. Make that raise, and return true, if they were
+ * not created. */
+static bool
+iseq_read_anon_param(rb_iseq_t *iseq, LINK_ANCHOR *const seq, int line, int node_id, int idx, int level)
+{
+    ID id = iseq_lvar_id(iseq, idx, level);
+    if (id != idMULT && id != idPow) return false;
+
+    const rb_iseq_t *owner = iseq;
+    for (int i=0; i<level; i++) {
+        owner = ISEQ_PARENT(owner);
+    }
+
+    if (ISEQ_COMPILE_DATA(owner)) {
+        ISEQ_COMPILE_DATA(owner)->anon_param_read = true;
+        return false;
+    }
+
+    const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(owner));
+    if (!flags.anon_unread || !(id == idMULT ? flags.anon_rest : flags.anon_kwrest)) return false;
+
+    VALUE mesg = rb_fstring(rb_sprintf("anonymous parameter %s was not kept, as the method does not use it", rb_id2name(id)));
+    ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_body(iseq, line, node_id, BIN(putspecialobject), 1, INT2FIX(VM_SPECIAL_OBJECT_VMCORE)));
+    ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_body(iseq, line, node_id, BIN(putobject), 1, rb_eRuntimeError));
+    ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_body(iseq, line, node_id, BIN(putobject), 1, mesg));
+    ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_send(iseq, line, node_id, id_core_raise, INT2FIX(2), NULL, INT2FIX(0), NULL));
+    RB_GC_GUARD(mesg);
+    return true;
+}
+
 static void
 iseq_add_getlocal(rb_iseq_t *iseq, LINK_ANCHOR *const seq, const NODE *const line_node, int idx, int level)
 {
+    if (iseq_read_anon_param(iseq, seq, nd_line(line_node), nd_node_id(line_node), idx, level)) return;
+
     if (iseq_local_block_param_p(iseq, idx, level)) {
         ADD_INSN2(seq, line_node, getblockparam, INT2FIX((idx) + VM_ENV_DATA_SIZE - 1), INT2FIX(level));
     }
@@ -14187,7 +14236,8 @@ ibf_dump_iseq_each(struct ibf_dump *dump, const rb_iseq_t *iseq)
         (flags.anon_kwrest      << 11) |
         (flags.use_block        << 12) |
         (flags.forwardable      << 13) |
-        (flags.accepts_no_block << 14);
+        (flags.accepts_no_block << 14) |
+        (flags.anon_unread      << 15);
 
 #if IBF_ISEQ_ENABLE_LOCAL_BUFFER
 #  define IBF_BODY_OFFSET(x) (x)
@@ -14430,6 +14480,7 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
     param.flags.use_block = (param_flags >> 12) & 1;
     param.flags.forwardable = (param_flags >> 13) & 1;
     param.flags.accepts_no_block = (param_flags >> 14) & 1;
+    param.flags.anon_unread = (param_flags >> 15) & 1;
     param.size = param_size;
     param.lead_num = param_lead_num;
     param.opt_num = param_opt_num;

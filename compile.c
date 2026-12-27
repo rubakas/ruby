@@ -2043,6 +2043,23 @@ iseq_local_block_param_p(const rb_iseq_t *iseq, unsigned int idx, unsigned int l
     }
 }
 
+/* Whether rb_block_param_proxy responds to `mid` on behalf of the block */
+static bool
+block_param_proxy_method_p(ID mid)
+{
+    switch (mid) {
+      case idCall:
+      case idAREF:
+      case idYield:
+      case idEqq:
+      case idNot:
+      case idNilP:
+        return true;
+      default:
+        return false;
+    }
+}
+
 static int
 iseq_block_param_id_p(const rb_iseq_t *iseq, ID id, int *pidx, int *plevel)
 {
@@ -10132,7 +10149,7 @@ compile_call(rb_iseq_t *iseq, LINK_ANCHOR *const ret, const NODE *const node, co
         if (type == NODE_CALL || type == NODE_OPCALL || type == NODE_QCALL) {
             int idx, level;
 
-            if ((mid == idCall || mid == idAREF || mid == idYield || mid == idEqq) &&
+            if (block_param_proxy_method_p(mid) &&
                 nd_type_p(get_nd_recv(node), NODE_LVAR) &&
                 iseq_block_param_id_p(iseq, RNODE_LVAR(get_nd_recv(node))->nd_vid, &idx, &level)) {
                 ADD_INSN2(recv, get_nd_recv(node), getblockparamproxy, INT2FIX(idx + VM_ENV_DATA_SIZE - 1), INT2FIX(level));

@@ -131,6 +131,10 @@ extern "C" {
         ci: *const rb_callinfo,
     ) -> *const rb_callable_method_entry_t;
 
+    pub static rb_cProc: VALUE;
+    pub fn rb_obj_not(obj: VALUE) -> VALUE;
+    pub fn rb_false(obj: VALUE) -> VALUE;
+
     pub fn rb_jit_iseq_mark_ep_escape_recorded(iseq: IseqPtr);
     pub fn rb_jit_iseq_ep_escape_recorded_p(iseq: IseqPtr) -> bool;
 
@@ -902,6 +906,8 @@ pub(crate) mod ids {
         name: aref               content: b"[]"
         name: r#yield            content: b"yield"
         name: eqq                content: b"==="
+        name: not                content: b"!"
+        name: nil_p              content: b"nil?"
     }
 }
 

@@ -1254,6 +1254,97 @@ class TestRubyOptimization < Test::Unit::TestCase
     END
   end
 
+  def bptest_not(&b) = !b
+  def bptest_nil_p(&b) = b.nil?
+  def bptest_not_nested(&b) = [1].map { !b }
+  def bptest_nil_p_args(&b) = b.nil?(1)
+  def bptest_nil_p_splat(a, &b) = b.nil?(*a)
+  def bptest_not_then_value(&b) = [!b, b.nil?, b, !b, b.nil?]
+  def bptest_not_reassigned(&b)
+    b = nil
+    [!b, b.nil?]
+  end
+
+  def test_block_param_proxy_not_and_nil_p
+    %i[bptest_not bptest_nil_p].each do |name|
+      assert_include(RubyVM::InstructionSequence.of(method(name)).disasm,
+                     "getblockparamproxy", "#{name} should use the block param proxy")
+      assert_equal(false, send(name) {})
+      assert_equal(true, send(name))
+      assert_equal(false, send(name, &:to_s))
+      assert_equal(false, send(name, &proc {}))
+      assert_equal(false, send(name, &method(:p)))
+    end
+    assert_equal([false], bptest_not_nested {})
+    assert_equal([true], bptest_not_nested)
+    assert_raise(ArgumentError) { bptest_nil_p_args {} }
+    assert_raise(ArgumentError) { bptest_nil_p_splat([1]) {} }
+    assert_equal(false, bptest_nil_p_splat([]) {})
+    assert_equal([true, true], bptest_not_reassigned {})
+    *head, b, c, d = bptest_not_then_value { :value }
+    assert_equal([false, false, false, false], head + [c, d])
+    assert_equal(:value, b.call)
+  end
+
+  def test_block_param_proxy_not_and_nil_p_should_not_create_objects
+    assert_separately [], <<-END
+      def vianot(&b) = !b
+      def vianil(&b) = b.nil?
+      vianot{}; vianil{} # warm up caches
+      h1 = {}; h2 = {}
+      ObjectSpace.count_objects(h1)
+      GC.start; GC.disable
+      ObjectSpace.count_objects(h1)
+      1000.times { vianot{}; vianil{} }
+      ObjectSpace.count_objects(h2)
+
+      assert_operator(h2[:T_DATA] - h1[:T_DATA], :<, 1000)
+    END
+  end
+
+  def test_block_param_proxy_not_and_nil_p_honor_redefinition
+    # Proc inherits both, so they can be defined in any of its ancestors.
+    %w[Proc Object Kernel BasicObject].each do |owner|
+      assert_separately [], <<-END
+        $VERBOSE = nil # silence "method redefined" warnings
+        def vianot(&b) = !b
+        def vianil(&b) = b.nil?
+        50.times do
+          assert_equal(false, vianot {})
+          assert_equal(false, vianil {})
+        end
+
+        #{owner == "Kernel" ? "module" : "class"} #{owner}
+          def !; ::Proc === self ? [:not, call] : (self ? false : true); end
+        end
+        assert_equal([:not, 1], vianot { 1 })
+        assert_equal(false, vianil {}) unless #{owner == "BasicObject"}
+
+        #{owner == "Kernel" ? "module" : "class"} #{owner}
+          def nil?; ::Proc === self ? [:nil, call] : false; end
+        end
+        assert_equal([:nil, 2], vianil { 2 }) unless #{owner == "BasicObject"}
+      END
+    end
+  end
+
+  def test_block_param_proxy_not_and_nil_p_honor_refinement
+    assert_separately [], <<-END
+      module R
+        refine Proc do
+          def ! = [:not, call]
+          def nil? = [:nil, call]
+        end
+      end
+      def plain(&b) = [!b, b.nil?]
+      assert_equal([false, false], plain { 1 })
+      using R
+      def refined(&b) = [!b, b.nil?]
+      assert_equal([[:not, 1], [:nil, 1]], refined { 1 })
+      assert_equal([false, false], plain { 1 })
+    END
+  end
+
   def test_peephole_optimization_without_trace
     assert_ruby_status [], <<-END
       RubyVM::InstructionSequence.compile_option = {trace_instruction: false}

@@ -10116,6 +10116,23 @@ fn gen_send_block_param_proxy(
         return None;
     }
 
+    // blk.nil? and !blk ask about the Proc and do not call the block. They are false
+    // as long as Proc inherits the C functions, which takes no Proc to tell.
+    let mid = unsafe { vm_ci_mid(ci) };
+    if mid == ID!(not) || mid == ID!(nil_p) {
+        let cfunc = if mid == ID!(not) { rb_obj_not as *mut c_void } else { rb_false as *mut c_void };
+        if argc != 0 || !jit.assume_expected_cfunc(asm, unsafe { rb_cProc }, mid, cfunc) {
+            gen_counter_incr(jit, asm, Counter::send_bpp_not_simple);
+            return None;
+        }
+
+        asm_comment!(asm, "block param proxy is neither nil nor false");
+        asm.stack_pop(1);
+        let ret = asm.stack_push(Type::False);
+        asm.mov(ret, Qfalse.into());
+        return Some(KeepCompiling);
+    }
+
     // Fall back to dynamic dispatch if this callsite is megamorphic
     if asm.ctx.get_chain_depth() >= SEND_MAX_DEPTH {
         gen_counter_incr(jit, asm, Counter::send_bpp_megamorphic);

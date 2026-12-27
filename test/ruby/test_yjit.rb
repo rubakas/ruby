@@ -760,6 +760,16 @@ class TestYJIT < Test::Unit::TestCase
     RUBY
   end
 
+  def test_getblockparamproxy_not_and_nil_p
+    assert_compiles(<<~'RUBY', insns: [:getblockparamproxy, :opt_not, :opt_nil_p], exits: {}, result: [false, false])
+      def foo(&blk) = [!blk, blk.nil?]
+
+      foo { }
+      foo { }
+      foo { }
+    RUBY
+  end
+
   def test_ifunc_getblockparamproxy
     assert_compiles(<<~'RUBY', insns: [:getblockparamproxy], exits: {})
       class Foo

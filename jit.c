@@ -1154,3 +1154,11 @@ rb_jit_frozen_obj_ivar_layout_stable_p(VALUE obj)
     // tree is full, making the shape complex.
     return rb_shape_object_id_child_exists_p(shape_id);
 }
+
+// A callinfo without keywords that is not on the GC heap, or NULL if there can't be one
+const struct rb_callinfo *
+rb_jit_packed_ci(ID mid, unsigned int flag, unsigned int argc)
+{
+    if (!USE_EMBED_CI || !VM_CI_EMBEDDABLE_P(mid, flag, argc, NULL)) return NULL;
+    return vm_ci_new_id(mid, flag, argc, NULL);
+}

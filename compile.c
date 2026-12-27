@@ -2132,10 +2132,40 @@ iseq_set_parameters_lvar_state(const rb_iseq_t *iseq)
     return COMPILE_OK;
 }
 
+/* If the local is the `*` or `**` of a method that was compiled to forward it (see
+ * pm_forward_rest_p() and pm_forward_rest_and_kwrest_p()), the method of core that
+ * creates its value. The code being compiled is not a part of that method then. */
+static ID
+iseq_forwarded_param_reader(const rb_iseq_t *iseq, int idx, int level)
+{
+    const ID id = iseq_lvar_id(iseq, idx, level);
+    if (id != idMULT && id != idPow) return 0;
+
+    for (int i=0; i<level; i++) {
+        iseq = ISEQ_PARENT(iseq);
+    }
+
+    if (!iseq_param_flags(ISEQ_BODY(iseq)).forwardable) return 0;
+    return id == idMULT ? id_core_forwarded_rest : id_core_forwarded_kwrest;
+}
+
+/* Whether the callinfo of a forwardable method is in its `*` rather than in `...` */
+static bool
+iseq_forwards_anonymous_rest_p(const struct rb_iseq_constant_body *body)
+{
+    return iseq_param_flags(body).forwardable && body->local_table[iseq_param_size(body) - 1] == idMULT;
+}
+
 static void
 iseq_add_getlocal(rb_iseq_t *iseq, LINK_ANCHOR *const seq, const NODE *const line_node, int idx, int level)
 {
-    if (iseq_local_block_param_p(iseq, idx, level)) {
+    const ID forwarded_param_reader = iseq_forwarded_param_reader(iseq, idx, level);
+
+    if (forwarded_param_reader) {
+        ADD_INSN1(seq, line_node, putspecialobject, INT2FIX(VM_SPECIAL_OBJECT_VMCORE));
+        ADD_SEND(seq, line_node, forwarded_param_reader, INT2FIX(0));
+    }
+    else if (iseq_local_block_param_p(iseq, idx, level)) {
         ADD_INSN2(seq, line_node, getblockparam, INT2FIX((idx) + VM_ENV_DATA_SIZE - 1), INT2FIX(level));
     }
     else {
@@ -10641,8 +10671,9 @@ compile_super(rb_iseq_t *iseq, LINK_ANCHOR *const ret, const NODE *const node, i
         /* forward ... */
         if (flags.forwardable) {
             flag |= VM_CALL_FORWARDING;
-            int idx = local_body->local_table_size - get_local_var_idx(liseq, idDot3);
-            ADD_GETLOCAL(args, node, idx, lvar_level);
+            int idx = local_body->local_table_size - get_local_var_idx(liseq, iseq_forwards_anonymous_rest_p(local_body) ? idMULT : idDot3);
+            ADD_INSN2(args, node, getlocal, INT2FIX(idx + VM_ENV_DATA_SIZE - 1), INT2FIX(lvar_level));
+            if (lvar_level > 0) access_outer_variables(iseq, lvar_level, iseq_lvar_id(iseq, idx, lvar_level));
         }
 
         if (flags.has_opt) {
@@ -10655,7 +10686,7 @@ compile_super(rb_iseq_t *iseq, LINK_ANCHOR *const ret, const NODE *const node, i
             i += j;
             argc = i;
         }
-        if (flags.has_rest) {
+        if (flags.has_rest && !flags.forwardable) {
             /* rest argument */
             int idx = local_body->local_table_size - iseq_param_rest_start(local_body);
             ADD_GETLOCAL(args, node, idx, lvar_level);

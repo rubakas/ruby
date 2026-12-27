@@ -148,6 +148,41 @@ class TestRestInFrame < Test::Unit::TestCase
     assert_kept_kw { |hash| to_forwarding_kw(**hash) }
   end
 
+  class Base
+    def all(*a, **o) = [a, o]
+    def rest(*a) = a
+    def later(*a, **o) = proc { [a, o] }
+  end
+
+  # These have the arguments in the frame instead of an array, and get them from ones that
+  # have an array that is used again
+  class Forward < Base
+    def all(*, **) = super
+    def rest(*) = super
+    def later(*, **) = proc { super }
+    def rest_later(*) = proc { method(:rest).super_method.call(*) }
+    def rest_eval(*) = (super() if false; eval("[*]"))
+    def from_args(*args) = rest(*args)
+    def from_opts(*args, **opts) = all(*args, **opts)
+    def later_from_opts(*args, **opts) = later(*args, **opts)
+    def rest_later_from_args(*args) = rest_later(*args)
+    def eval_from_args(*args) = rest_eval(*args)
+    def keywords_as_hash(**opts) = rest(**opts)
+  end
+
+  def test_with_forwarded_super
+    object = Forward.new
+    assert_kept { |list| object.from_args(*list) }
+    assert_kept { |list| object.rest_later_from_args(*list) }
+    assert_kept { |list| object.eval_from_args(*list) }
+    assert_kept { |list| object.from_opts(*list).first }
+    assert_kept { |list| result = object.later_from_opts(*list); proc { result.call.call.first } }
+    assert_kept_kw { |hash| object.from_opts(1, **hash).last }
+    assert_kept_kw { |hash| result = object.later_from_opts(1, **hash); proc { result.call.call.last } }
+    assert_equal([{a: 1}], object.keywords_as_hash(a: 1))
+    assert_equal([], object.keywords_as_hash)
+  end
+
   def changed_source_kw(hash, **opts) = (hash[:late] = 1; all_kw(**opts))
   def same_kw(**opts) = eval("opts").equal?(eval("opts"))
   def eval_nil_kw(**opts) = (eval("opts = nil"); eval("opts"))

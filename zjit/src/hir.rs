@@ -2931,6 +2931,24 @@ pub enum ValidationError {
     MiscValidationError(InsnId, String),
 }
 
+/// The callinfo to leave in the frame of `def foo(*) = super` for `argc` arguments, which are
+/// what is left of the arguments of `ci` after expanding a splat and collecting keywords. Just
+/// a splat is not expanded.
+pub fn forwarded_rest_ci(ci: *const rb_callinfo, argc: usize) -> Option<*const rb_callinfo> {
+    let argc = u16::try_from(argc).ok()?;
+    unsafe extern "C" {
+        fn rb_jit_packed_ci(mid: ID, flag: u32, argc: u32) -> *const rb_callinfo;
+    }
+    let ci_flags = unsafe { rb_vm_ci_flag(ci) };
+    if ci_flags & (VM_CALL_ARGS_SPLAT | VM_CALL_KWARG) == 0 {
+        return Some(ci);
+    }
+    // The callee can pass on the array more than once, so do not say that it can be changed
+    let flag = if unsafe { rb_vm_ci_argc(ci) } == 1 { ci_flags & VM_CALL_ARGS_SPLAT } else { 0 };
+    let packed = unsafe { rb_jit_packed_ci(rb_vm_ci_mid(ci), flag, argc.into()) };
+    if packed.is_null() { None } else { Some(packed) }
+}
+
 /// Set of flags incompatible with direct sends to forwardable callees.
 const FORWARDABLE_CALLEE_BLOCKERS: u32 =
     // `gen_send_iseq_direct` currently handles only the interpreter's `vm_call_iseq_forwardable`
@@ -2952,7 +2970,10 @@ fn can_direct_send(iseq: *const rb_iseq_t, caller_args: &CallerArguments, has_bl
 
     use Counter::*;
     let forwardable = params.flags.forwardable();
-    if forwardable && caller_args.flags & FORWARDABLE_CALLEE_BLOCKERS != 0
+    // For `def foo(*) = super`, the splat is expanded and does not reach the callee
+    let expanded_splat = params.flags.has_rest() && caller_splat.is_some();
+    let blockers = if expanded_splat { FORWARDABLE_CALLEE_BLOCKERS & !VM_CALL_ARGS_SPLAT } else { FORWARDABLE_CALLEE_BLOCKERS };
+    if forwardable && caller_args.flags & blockers != 0
                                        { count_failure(complex_arg_pass_param_forwardable) }
     if params.flags.has_kwrest()  { count_failure(complex_arg_pass_param_kwrest) }
 
@@ -3179,6 +3200,8 @@ struct SendDirectArgs {
 struct CallerArguments<'a> {
     /// Argument values in the order stored by the original Send.
     original: &'a [InsnId],
+    /// The Send's callinfo.
+    ci: *const rb_callinfo,
     /// Call-site flags from the Send's callinfo.
     flags: u32,
     /// Explicit keyword metadata, or null when the caller has no keywords.
@@ -3207,7 +3230,7 @@ impl<'a> CallerArguments<'a> {
             None
         };
 
-        Self { original, flags, kwarg, kwarg_count, splat_arg_idx }
+        Self { original, ci, flags, kwarg, kwarg_count, splat_arg_idx }
     }
 }
 
@@ -4463,7 +4486,21 @@ impl Function {
     fn build_send_direct_args(&self, caller_args: &CallerArguments, caller_splat: Option<CallerSplat>, iseq: IseqPtr, has_block: bool) -> Result<SendDirectCall, SendDirectFailure> {
         can_direct_send(iseq, caller_args, has_block, caller_splat)?;
         // A forwardable callee takes the caller's arguments as is.
-        if unsafe { iseq.params() }.flags.forwardable() {
+        let flags = unsafe { iseq.params() }.flags;
+        if flags.forwardable() && flags.has_rest() {
+            // `def foo(*) = super` takes plain arguments, with keywords as a Hash. But `*` of
+            // just a splat is that same array, so that changes to it are visible in the callee.
+            // See vm_call_iseq_fwd_setup().
+            let caller_splat = if caller_args.original.len() == 1 { None } else { caller_splat };
+            let args = Self::expand_caller_splat_args(caller_args, caller_splat);
+            let (args, _) = Self::plan_send_direct_keyword_arguments(args, caller_args, iseq)
+                .map_err(SendDirectFailure::new)?;
+            if forwarded_rest_ci(caller_args.ci, args.len()).is_none() {
+                return Err(SendDirectFailure::new(OperandTooLarge));
+            }
+            return Ok(SendDirectCall { args, jit_entry_idx: 0 });
+        }
+        if flags.forwardable() {
             return Ok(SendDirectCall {
                 args: caller_args.original.iter().copied().map(SendDirectArg::Existing).collect(),
                 jit_entry_idx: 0,

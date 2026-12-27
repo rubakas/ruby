@@ -84,7 +84,13 @@ typedef struct {
 static void
 pm_iseq_add_getlocal(rb_iseq_t *iseq, LINK_ANCHOR *const seq, int line, int node_id, int idx, int level)
 {
-    if (iseq_local_block_param_p(iseq, idx, level)) {
+    const ID forwarded_param_reader = iseq_forwarded_param_reader(iseq, idx, level);
+
+    if (forwarded_param_reader) {
+        ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_body(iseq, line, node_id, BIN(putspecialobject), 1, INT2FIX(VM_SPECIAL_OBJECT_VMCORE)));
+        ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_send(iseq, line, node_id, forwarded_param_reader, INT2FIX(0), NULL, INT2FIX(0), NULL));
+    }
+    else if (iseq_local_block_param_p(iseq, idx, level)) {
         ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_body(iseq, line, node_id, BIN(getblockparam), 2, INT2FIX((idx) + VM_ENV_DATA_SIZE - 1), INT2FIX(level)));
     }
     else {
@@ -6367,6 +6373,89 @@ pm_compile_constant_path_operator_write_node(rb_iseq_t *iseq, const pm_constant_
     PUSH_INSN1(ret, location, setconstant, name);
 }
 
+/** What the body of a method does with its anonymous `*` and `**`. */
+typedef struct {
+    /** Whether there is a `super` that passes them on. */
+    bool super;
+
+    /** Whether there may be anything that needs the array or the hash. */
+    bool read;
+} pm_rest_uses_t;
+
+static pm_visit_result_t
+pm_rest_uses_visit(const pm_node_t *node, void *data)
+{
+    pm_rest_uses_t *uses = data;
+
+    switch (PM_NODE_TYPE(node)) {
+      case PM_FORWARDING_SUPER_NODE:
+        uses->super = true;
+        break;
+      case PM_SPLAT_NODE:
+        if (((const pm_splat_node_t *) node)->expression == NULL) uses->read = true;
+        break;
+      case PM_ASSOC_SPLAT_NODE:
+        if (((const pm_assoc_splat_node_t *) node)->value == NULL) uses->read = true;
+        break;
+      default:
+        break;
+    }
+
+    return uses->read ? PM_VISIT_STOP : PM_VISIT_DESCEND;
+}
+
+static bool
+pm_rest_only_for_super_p(const pm_scope_node_t *scope_node)
+{
+    pm_rest_uses_t uses = { 0 };
+    pm_visit_node(scope_node->body, pm_rest_uses_visit, &uses);
+    return uses.super && !uses.read;
+}
+
+/**
+ * Whether this is a method such as `def foo(*) = super`, that takes nothing but
+ * an anonymous `*`, and only passes it on with `super`. It does not need the
+ * array, so it can be forwardable, like `def foo(...) = super`.
+ */
+static bool
+pm_forward_rest_p(const rb_iseq_t *iseq, const pm_scope_node_t *scope_node, const pm_parameters_node_t *parameters_node)
+{
+    if (ISEQ_BODY(iseq)->type != ISEQ_TYPE_METHOD || !parameters_node || !scope_node->body) return false;
+
+    const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(iseq));
+    if (!flags.anon_rest || flags.forwardable || iseq_param_size(ISEQ_BODY(iseq)) != 1) return false;
+    if (parameters_node->keyword_rest || parameters_node->block) return false;
+
+    return pm_rest_only_for_super_p(scope_node);
+}
+
+/**
+ * Whether this is a method such as `def foo(*, **) = super`, that takes nothing
+ * but these two, and only passes them on with `super`. That is the same as
+ * `def foo(...) = super`, so compile it as such, except that the callinfo is in
+ * the `*` local, and that the `**` local is not used.
+ */
+static bool
+pm_forward_rest_and_kwrest_p(const rb_iseq_t *iseq, const pm_scope_node_t *scope_node, const pm_parameters_node_t *parameters_node)
+{
+    if (ISEQ_BODY(iseq)->type != ISEQ_TYPE_METHOD || !scope_node->body) return false;
+
+    if (parameters_node->requireds.size || parameters_node->optionals.size || parameters_node->posts.size ||
+        parameters_node->keywords.size || parameters_node->block) {
+        return false;
+    }
+
+    const pm_node_t *rest = parameters_node->rest;
+    const pm_node_t *keyword_rest = parameters_node->keyword_rest;
+    if (!rest || !PM_NODE_TYPE_P(rest, PM_REST_PARAMETER_NODE) || ((const pm_rest_parameter_node_t *) rest)->name) return false;
+    if (!keyword_rest || !PM_NODE_TYPE_P(keyword_rest, PM_KEYWORD_REST_PARAMETER_NODE) ||
+        ((const pm_keyword_rest_parameter_node_t *) keyword_rest)->name) {
+        return false;
+    }
+
+    return pm_rest_only_for_super_p(scope_node);
+}
+
 /**
  * Compile a scope node, which is a special kind of node that represents a new
  * lexical scope, attached to a node in the AST.
@@ -6427,6 +6516,7 @@ pm_compile_scope_node(rb_iseq_t *iseq, pm_scope_node_t *scope_node, const pm_nod
     // Copied after the local table once it is allocated.
     VALUE kw_default_values = Qfalse;
     VALUE kw_complex_mark = Qfalse;
+    bool forward_rest_and_kwrest = false;
 
     if (parameters_node) {
         optionals_list = &parameters_node->optionals;
@@ -6435,7 +6525,12 @@ pm_compile_scope_node(rb_iseq_t *iseq, pm_scope_node_t *scope_node, const pm_nod
         posts_list = &parameters_node->posts;
 
         const pm_node_t *keyword_rest = parameters_node->keyword_rest;
-        if (keywords_list->size) {
+        if (pm_forward_rest_and_kwrest_p(iseq, scope_node, parameters_node)) {
+            forward_rest_and_kwrest = true;
+            rb_iseq_param_unpack(body)->flags.use_block = true;
+            rb_iseq_param_unpack(body)->flags.forwardable = true;
+        }
+        else if (keywords_list->size) {
             keyword = rb_iseq_param_add_keyword(body, false);
         }
         else if (keyword_rest && PM_NODE_TYPE_P(keyword_rest, PM_KEYWORD_REST_PARAMETER_NODE)) {
@@ -6674,7 +6769,14 @@ pm_compile_scope_node(rb_iseq_t *iseq, pm_scope_node_t *scope_node, const pm_nod
 
     // def foo(a, (b, *c, d), e = 1, *f, g, (h, *i, j), k:, l: 1, **m, &n)
     //                               ^^
-    if (parameters_node && parameters_node->rest) {
+    if (forward_rest_and_kwrest) {
+        // def foo(*, **) = super
+        //         ^^^^^
+        // Not parameters as far as calls are concerned, but later code can read them
+        pm_insert_local_special(PM_CONSTANT_MULT, idMULT, local_index++, &index_lookup_table, local_table_for_iseq);
+        pm_insert_local_special(PM_CONSTANT_POW, idPow, local_index++, &index_lookup_table, local_table_for_iseq);
+    }
+    else if (parameters_node && parameters_node->rest) {
         // If there's a trailing comma, we'll have an implicit rest node,
         // and we don't want it to impact the rest variables on param
         if (!(PM_NODE_TYPE_P(parameters_node->rest, PM_IMPLICIT_REST_NODE))) {
@@ -6830,7 +6932,7 @@ pm_compile_scope_node(rb_iseq_t *iseq, pm_scope_node_t *scope_node, const pm_nod
     if (parameters_node) {
         // def foo(a, (b, *c, d), e = 1, *f, g, (h, *i, j), k:, l: 1, **m, &n)
         //                                                             ^^^
-        if (parameters_node->keyword_rest) {
+        if (parameters_node->keyword_rest && !forward_rest_and_kwrest) {
             switch (PM_NODE_TYPE(parameters_node->keyword_rest)) {
               case PM_NO_KEYWORDS_PARAMETER_NODE: {
                 // def foo(a, (b, *c, d), e = 1, *f, g, (h, *i, j), k:, l: 1, **nil, &n)
@@ -7045,9 +7147,13 @@ pm_compile_scope_node(rb_iseq_t *iseq, pm_scope_node_t *scope_node, const pm_nod
     scope_node->index_lookup_table = index_lookup_table;
     iseq_calc_param_size(iseq);
 
-    if (iseq_param_flags(ISEQ_BODY(iseq)).forwardable) {
-        // We're treating `...` as a parameter so that frame
-        // pushing won't clobber it.
+    if (pm_forward_rest_p(iseq, scope_node, parameters_node)) {
+        // The `*` local takes the place of `...`, and is counted already.
+        rb_iseq_param_unpack(ISEQ_BODY(iseq))->flags.forwardable = true;
+    }
+    else if (iseq_param_flags(ISEQ_BODY(iseq)).forwardable) {
+        // We're treating `...`, or the `*` of `*, **`, as a parameter so that
+        // frame pushing won't clobber it.
         rb_iseq_param_unpack(ISEQ_BODY(iseq))->size += 1;
     }
 
@@ -8277,8 +8383,17 @@ pm_compile_forwarding_super_node(rb_iseq_t *iseq, const pm_forwarding_super_node
 
     if (flags.forwardable) {
         flag |= VM_CALL_FORWARDING;
-        pm_local_index_t mult_local = pm_lookup_local_index(iseq, scope_node, PM_CONSTANT_DOT3, 0);
-        PUSH_GETLOCAL(ret, *location, mult_local.index, mult_local.level);
+
+        if (iseq_forwards_anonymous_rest_p(local_body)) {
+            // def foo(*) = super
+            int idx = local_body->local_table_size - (iseq_param_size(local_body) - 1);
+            PUSH_INSN2(ret, *location, getlocal, INT2FIX(idx + VM_ENV_DATA_SIZE - 1), INT2FIX(depth));
+            if (depth > 0) access_outer_variables(iseq, depth, iseq_lvar_id(iseq, idx, depth));
+        }
+        else {
+            pm_local_index_t mult_local = pm_lookup_local_index(iseq, scope_node, PM_CONSTANT_DOT3, 0);
+            PUSH_GETLOCAL(ret, *location, mult_local.index, mult_local.level);
+        }
 
         const struct rb_callinfo *callinfo = new_callinfo(iseq, 0, 0, flag, NULL, block != NULL);
         PUSH_INSN2(ret, *location, invokesuperforward, callinfo, block);

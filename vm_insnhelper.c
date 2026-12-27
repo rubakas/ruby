@@ -3167,7 +3167,7 @@ vm_call_iseq_setup_tailcall_opt_start(rb_execution_context_t *ec, rb_control_fra
 static void
 args_setup_kw_parameters(rb_execution_context_t *const ec, const rb_iseq_t *const iseq, const rb_callable_method_entry_t *cme,
                          VALUE *const passed_values, const int passed_keyword_len, const VALUE *const passed_keywords,
-                         VALUE *const locals);
+                         VALUE *const locals, bool kwrest_in_frame);
 
 static VALUE
 vm_call_iseq_forwardable(rb_execution_context_t *ec, rb_control_frame_t *cfp,
@@ -3220,7 +3220,7 @@ vm_call_iseq_setup_kwparm_kwarg(rb_execution_context_t *ec, rb_control_frame_t *
     VALUE * const ci_kws = ALLOCA_N(VALUE, ci_kw_len);
     MEMCPY(ci_kws, argv + lead_num + given_opt, VALUE, ci_kw_len);
     vm_check_stack_overflow(cfp, body, argv);
-    args_setup_kw_parameters(ec, iseq, vm_cc_cme(cc), ci_kws, ci_kw_len, ci_keywords, klocals);
+    args_setup_kw_parameters(ec, iseq, vm_cc_cme(cc), ci_kws, ci_kw_len, ci_keywords, klocals, false);
     const int opt_pc = vm_callee_setup_kw_opt(body, argv, given_opt);
 
     int param = iseq_param_size(body);
@@ -3430,13 +3430,13 @@ vm_callee_setup_arg(rb_execution_context_t *ec, struct rb_calling_info *calling,
                     VALUE * const ci_kws = ALLOCA_N(VALUE, ci_kw_len);
                     MEMCPY(ci_kws, argv + lead_num + given_opt, VALUE, ci_kw_len);
 
-                    args_setup_kw_parameters(ec, iseq, vm_cc_cme(cc), ci_kws, ci_kw_len, ci_keywords, klocals);
+                    args_setup_kw_parameters(ec, iseq, vm_cc_cme(cc), ci_kws, ci_kw_len, ci_keywords, klocals, false);
 
                     CC_SET_FASTPATH(cc, vm_call_iseq_setup_kwparm_kwarg,
                                     vm_call_cacheable(ci, cc));
                 }
                 else {
-                    args_setup_kw_parameters(ec, iseq, vm_cc_cme(cc), NULL, 0, NULL, klocals);
+                    args_setup_kw_parameters(ec, iseq, vm_cc_cme(cc), NULL, 0, NULL, klocals, false);
 
                     if (klocals[kw_num] == INT2FIX(0)) {
                         /* copy from default_values */

@@ -45,6 +45,88 @@ arg_rest_dup(struct args_info *args)
     }
 }
 
+/*
+ * A rest parameter that the body only passes on (rest_in_frame, kwrest_in_frame) is not
+ * referred to once the frame is gone. So there is one array and one hash for each depth of
+ * the VM stack, and the next such frame at that depth uses them again. When something can
+ * keep the frame, vm_make_env_each() gives it ones of its own.
+ *
+ * ec->cfp is the caller, and the frame that is about to be pushed is next to it.
+ */
+static struct rb_frame_rest *
+vm_frame_rest_slot(rb_execution_context_t *ec)
+{
+    const unsigned int depth = (unsigned int)(RUBY_VM_END_CONTROL_FRAME(ec) - ec->cfp);
+
+    if (UNLIKELY(depth >= ec->frame_rest.capa)) {
+        const unsigned int old_capa = ec->frame_rest.capa;
+        const unsigned int capa = depth < 32 ? 64 : depth * 2;
+        SIZED_REALLOC_N(ec->frame_rest.slots, struct rb_frame_rest, capa, old_capa);
+        MEMZERO(ec->frame_rest.slots + old_capa, struct rb_frame_rest, capa - old_capa);
+        ec->frame_rest.capa = capa;
+    }
+    return &ec->frame_rest.slots[depth];
+}
+
+static VALUE
+vm_frame_rest_array(rb_execution_context_t *ec, rb_len_t n1, const VALUE *elts1, rb_len_t n2, const VALUE *elts2)
+{
+    VALUE ary = vm_frame_rest_slot(ec)->array;
+
+    if (UNLIKELY(!ary)) {
+        ary = rb_ary_frame_new();
+        vm_frame_rest_slot(ec)->array = ary;
+    }
+
+    rb_ary_frame_fill(ary, n1, elts1, n2, elts2);
+    return ary;
+}
+
+/* An empty hash for up to capa keywords */
+VALUE
+rb_vm_frame_rest_hash(rb_execution_context_t *ec, int capa)
+{
+    if (capa > RHASH_AR_TABLE_MAX_SIZE) return rb_hash_new_capa(capa);
+
+    VALUE hash = vm_frame_rest_slot(ec)->hash;
+
+    if (UNLIKELY(!hash)) {
+        hash = rb_hash_frame_new();
+        vm_frame_rest_slot(ec)->hash = hash;
+    }
+    else {
+        rb_hash_frame_clear(hash);
+    }
+    return hash;
+}
+
+/* rb_hash_dup() for a keyword rest parameter */
+static VALUE
+args_kwrest_dup(rb_execution_context_t *ec, bool kwrest_in_frame, VALUE hash)
+{
+    if (kwrest_in_frame && rb_hash_frame_copyable_p(hash)) {
+        VALUE frame_hash = rb_vm_frame_rest_hash(ec, 0);
+        rb_hash_frame_copy(frame_hash, hash);
+        return frame_hash;
+    }
+    return rb_hash_dup(hash);
+}
+
+/* For the JITs: the rest parameter of a callee with rest_in_frame */
+VALUE
+rb_vm_frame_rest_array(rb_execution_context_t *ec, rb_len_t n, const VALUE *elts)
+{
+    if (n > RARRAY_FRAME_CAPA) return rb_ec_ary_new_from_values(ec, n, elts);
+    return vm_frame_rest_array(ec, n, elts, 0, NULL);
+}
+
+VALUE
+rb_vm_frame_rest_array_dup(rb_execution_context_t *ec, VALUE ary)
+{
+    if (RARRAY_LEN(ary) > RARRAY_FRAME_CAPA) return rb_ary_dup(ary);
+    return vm_frame_rest_array(ec, RARRAY_LEN(ary), RARRAY_CONST_PTR(ary), 0, NULL);
+}
+
 static inline int
 args_argc(struct args_info *args)
 {
@@ -186,12 +268,12 @@ args_rest_array(struct args_info *args)
 }
 
 static int
-args_kw_argv_to_hash(struct args_info *args)
+args_kw_argv_to_hash(rb_execution_context_t *ec, struct args_info *args, bool kwrest_in_frame)
 {
     const struct rb_callinfo_kwarg *kw_arg = args->kw_arg;
     const VALUE *const passed_keywords = kw_arg->keywords;
     const int kw_len = kw_arg->keyword_len;
-    VALUE h = rb_hash_new_capa(kw_len);
+    VALUE h = kwrest_in_frame ? rb_vm_frame_rest_hash(ec, kw_len) : rb_hash_new_capa(kw_len);
     const int kw_start = args->argc - kw_len;
     const VALUE * const kw_argv = args->argv + kw_start;
     int i;
@@ -365,7 +447,7 @@ args_setup_kw_extend_sp(rb_execution_context_t *const ec, VALUE *const end)
 static void
 args_setup_kw_parameters(rb_execution_context_t *const ec, const rb_iseq_t *const iseq, const rb_callable_method_entry_t *cme,
                          VALUE *const passed_values, const int passed_keyword_len, const VALUE *const passed_keywords,
-                         VALUE *const locals)
+                         VALUE *const locals, bool kwrest_in_frame)
 {
     const struct rb_iseq_constant_body *const body = ISEQ_BODY(iseq);
     const ID *acceptable_keywords = iseq_param_keyword_table(body);
@@ -408,7 +490,19 @@ args_setup_kw_parameters(rb_execution_context_t *const ec, const rb_iseq_t *cons
 
     if (iseq_param_flags(ISEQ_BODY(iseq)).has_kwrest) {
         const int rest_hash_index = key_num + 1;
-        locals[rest_hash_index] = make_rest_kw_hash(passed_keywords, passed_keyword_len, passed_values);
+        if (kwrest_in_frame) {
+            /* nil goes for no keywords where it is passed on, see vm_own_frame_rest() */
+            VALUE hash = Qnil;
+            for (i=0; found < passed_keyword_len && i<passed_keyword_len; i++) {
+                if (UNDEF_P(passed_values[i])) continue;
+                if (NIL_P(hash)) hash = rb_vm_frame_rest_hash(ec, passed_keyword_len);
+                rb_hash_aset(hash, passed_keywords[i], passed_values[i]);
+            }
+            locals[rest_hash_index] = hash;
+        }
+        else {
+            locals[rest_hash_index] = make_rest_kw_hash(passed_keywords, passed_keyword_len, passed_values);
+        }
     }
     else {
         if (found != passed_keyword_len) {
@@ -528,7 +622,7 @@ args_setup_block_parameter(const rb_execution_context_t *ec, struct rb_calling_i
 }
 
 static inline int
-ignore_keyword_hash_p(VALUE keyword_hash, const rb_iseq_t * const iseq, unsigned int * kw_flag, VALUE * converted_keyword_hash)
+ignore_keyword_hash_p(rb_execution_context_t *ec, VALUE keyword_hash, const rb_iseq_t * const iseq, unsigned int * kw_flag, VALUE * converted_keyword_hash, bool kwrest_in_frame)
 {
     const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(iseq));
 
@@ -552,7 +646,7 @@ ignore_keyword_hash_p(VALUE keyword_hash, const rb_iseq_t * const iseq, unsigned
         (flags.has_kwrest ||
          flags.ruby2_keywords)) {
         *kw_flag |= VM_CALL_KW_SPLAT_MUT;
-        keyword_hash = rb_hash_dup(keyword_hash);
+        keyword_hash = args_kwrest_dup(ec, kwrest_in_frame, keyword_hash);
     }
     *converted_keyword_hash = keyword_hash;
 
@@ -608,6 +702,7 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
     int given_argc;
     unsigned int ci_flag = vm_ci_flag(ci);
     unsigned int kw_flag = ci_flag & (VM_CALL_KWARG | VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT);
+    const bool kwrest_in_frame = ISEQ_BODY(iseq)->kwrest_in_frame && !(ci_flag & VM_CALL_TAILCALL);
     int opt_pc = 0, allow_autosplat = !kw_flag;
     struct args_info args_body, *args;
     VALUE keyword_hash = Qnil;
@@ -691,7 +786,7 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
         }
         else {
             args->kw_argv = NULL;
-            given_argc = args_kw_argv_to_hash(args);
+            given_argc = args_kw_argv_to_hash(ec, args, kwrest_in_frame);
             kw_flag |= VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT;
         }
     }
@@ -706,7 +801,7 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
         keyword_hash = locals[--args->argc];
         args->rest = locals[--args->argc];
 
-        if (ignore_keyword_hash_p(keyword_hash, iseq, &kw_flag, &converted_keyword_hash)) {
+        if (ignore_keyword_hash_p(ec, keyword_hash, iseq, &kw_flag, &converted_keyword_hash, kwrest_in_frame)) {
             keyword_hash = Qnil;
         }
         else if (UNLIKELY(flags.ruby2_keywords)) {
@@ -772,7 +867,7 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
                 // Unset rest_dupped set by anon_rest as we may need to modify splat in this case
                 args->rest_dupped = false;
 
-                if (ignore_keyword_hash_p(rest_last, iseq, &kw_flag, &converted_keyword_hash)) {
+                if (ignore_keyword_hash_p(ec, rest_last, iseq, &kw_flag, &converted_keyword_hash, kwrest_in_frame)) {
                     if (flags.has_rest) {
                         // Only duplicate/modify splat array if it will be used
                         arg_rest_dup(args);
@@ -829,7 +924,7 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
         if (args->argc > 0 && (kw_flag & VM_CALL_KW_SPLAT)) {
             // f(**kw)
             VALUE last_arg = args->argv[args->argc-1];
-            if (ignore_keyword_hash_p(last_arg, iseq, &kw_flag, &converted_keyword_hash)) {
+            if (ignore_keyword_hash_p(ec, last_arg, iseq, &kw_flag, &converted_keyword_hash, kwrest_in_frame)) {
                 args->argc--;
                 given_argc--;
             }
@@ -910,7 +1005,9 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
         args_setup_lead_parameters(args, iseq_param_lead_num(ISEQ_BODY(iseq)), locals + 0);
     }
 
-    if (flags.has_rest || flags.has_post){
+    const bool rest_in_frame = flags.rest_in_frame && !flags.ruby2_keywords &&
+        !splat_flagged_keyword_hash && !(ci_flag & VM_CALL_TAILCALL);
+    if ((flags.has_rest && !rest_in_frame) || flags.has_post) {
         args_copy(args);
     }
 
@@ -929,7 +1026,16 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
             *rest_local = args->rest = rb_cArray_empty_frozen;
             args->rest_index = 0;
         }
+        else if (rest_in_frame && args_argc(args) <= RARRAY_FRAME_CAPA &&
+                 !(args->rest && args->rest_dupped && args->argc == 0 && args->rest_index == 0)) {
+            const int rest_len = args_argc(args) - args->argc;
+            *rest_local = vm_frame_rest_array(ec, args->argc, args->argv, rest_len,
+                                              rest_len > 0 ? args_rest_argv(args) : NULL);
+            args->argc = 0;
+            args->rest = Qfalse;
+        }
         else {
+            if (rest_in_frame) args_copy(args);
             args_setup_rest_parameter(args, rest_local);
             VALUE ary = *rest_local;
             rb_len_t index = RARRAY_LEN(ary);
@@ -950,7 +1056,7 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
 
         if (args->kw_argv != NULL) {
             const struct rb_callinfo_kwarg *kw_arg = args->kw_arg;
-            args_setup_kw_parameters(ec, iseq, cme, args->kw_argv, kw_arg->keyword_len, kw_arg->keywords, klocals);
+            args_setup_kw_parameters(ec, iseq, cme, args->kw_argv, kw_arg->keyword_len, kw_arg->keywords, klocals, kwrest_in_frame);
         }
         else if (!NIL_P(keyword_hash)) {
             bool remove_hash_value = false;
@@ -973,12 +1079,12 @@ setup_parameters_complex(rb_execution_context_t * const ec, const rb_iseq_t * co
                 VM_ASSERT(args_argc(args) == 1);
             }
 #endif
-            args_setup_kw_parameters(ec, iseq, cme, NULL, 0, NULL, klocals);
+            args_setup_kw_parameters(ec, iseq, cme, NULL, 0, NULL, klocals, kwrest_in_frame);
         }
     }
     else if (flags.has_kwrest) {
         args_setup_kw_rest_parameter(keyword_hash, locals + iseq_param_kw_rest_start(ISEQ_BODY(iseq)),
-            kw_flag, flags.anon_kwrest);
+            kw_flag, flags.anon_kwrest || kwrest_in_frame);
     }
     else if (!NIL_P(keyword_hash) && RHASH_SIZE(keyword_hash) > 0 && arg_setup_type == arg_setup_method) {
         argument_kw_error(ec, iseq, cme, "unknown", rb_hash_keys(keyword_hash));

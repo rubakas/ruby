@@ -58,6 +58,8 @@ VALUE rb_cArray_empty_frozen;
  *          being on a separately allocated buffer).
  * 3-9: RARRAY_EMBED_LEN
  *          The length of the array when RARRAY_EMBED_FLAG is set.
+ * 11:  RARRAY_FRAME_FLAG
+ *          The array belongs to a frame of the VM stack and is used again after it.
  * 12:  RARRAY_SHARED_ROOT_FLAG
  *          The array is a shared root that does reference counting. The buffer
  *          this array points to is owned by this array but may be pointed to
@@ -629,6 +631,7 @@ ary_ensure_room_for_push(VALUE ary, rb_len_t add_len)
         rb_ary_modify_check(ary);
     }
     capa = ARY_CAPA(ary);
+    RUBY_ASSERT(!FL_TEST_RAW(ary, RARRAY_FRAME_FLAG));
     if (new_len > capa) {
         ary_double_capa(ary, new_len);
     }
@@ -2962,6 +2965,28 @@ static VALUE
 rb_ary_empty_p(VALUE ary)
 {
     return RBOOL(RARRAY_LEN(ary) == 0);
+}
+
+/* An array for the rest parameter of a frame, see vm_frame_rest_array() */
+VALUE
+rb_ary_frame_new(void)
+{
+    VALUE ary = rb_ary_new_capa(RARRAY_FRAME_CAPA);
+
+    RUBY_ASSERT(ARY_EMBED_P(ary));
+    FL_SET_RAW(ary, RARRAY_FRAME_FLAG);
+    return ary;
+}
+
+void
+rb_ary_frame_fill(VALUE ary, rb_len_t n1, const VALUE *elts1, rb_len_t n2, const VALUE *elts2)
+{
+    RUBY_ASSERT(FL_TEST_RAW(ary, RARRAY_FRAME_FLAG) && ARY_EMBED_P(ary) && !OBJ_FROZEN(ary));
+    RUBY_ASSERT(n1 + n2 <= RARRAY_FRAME_CAPA);
+
+    if (n1 > 0) ary_memcpy(ary, 0, n1, elts1);
+    if (n2 > 0) ary_memcpy(ary, n1, n2, elts2);
+    ARY_SET_LEN(ary, n1 + n2);
 }
 
 VALUE

@@ -8049,15 +8049,25 @@ fn gen_send_iseq(
         jit_save_pc(jit, asm);
         gen_save_sp(asm);
 
+        // The callee only passes the array on, so it is one that is used again after its frame.
+        let rest_in_frame = unsafe { rb_get_iseq_flags_rest_in_frame(iseq) };
+
         let rest_param_array = if splat_call {
             let non_rest_arg_count = argc - 1;
             // We start by dupping the array because someone else might have
             // a reference to it. This also normalizes to an ::Array instance.
             let array = asm.stack_opnd(0);
-            let array = asm.ccall(
-                rb_ary_dup as *const u8,
-                vec![array],
-            );
+            let array = if rest_in_frame && non_rest_arg_count == required_num + opt_num {
+                asm.ccall(
+                    rb_vm_frame_rest_array_dup as *const u8,
+                    vec![EC, array],
+                )
+            } else {
+                asm.ccall(
+                    rb_ary_dup as *const u8,
+                    vec![array],
+                )
+            };
             asm.stack_pop(1); // Pop array after ccall to use a register for passing it.
 
             // This is the end stack state of all `non_rest_arg_count` situations below
@@ -8120,7 +8130,7 @@ fn gen_send_iseq(
             };
 
             let new_ary = asm.ccall(
-                rb_ec_ary_new_from_values as *const u8,
+                if rest_in_frame { rb_vm_frame_rest_array as *const u8 } else { rb_ec_ary_new_from_values as *const u8 },
                 vec![
                     EC,
                     Opnd::UImm(n.into()),
@@ -8601,14 +8611,19 @@ fn gen_iseq_kw_call(
     // the supplied keyword arguments
     let kwrest_type = if has_kwrest {
         c_callable! {
-            fn build_kw_rest(rest_mask: u64, stack_kwargs: *const VALUE, keywords: *const rb_callinfo_kwarg) -> VALUE {
+            // ec is null unless the hash is one that is used again after the frame of the callee
+            fn build_kw_rest(rest_mask: u64, stack_kwargs: *const VALUE, keywords: *const rb_callinfo_kwarg, ec: EcPtr) -> VALUE {
                 if keywords.is_null() {
                     return unsafe { rb_hash_new() };
                 }
 
                 // Use the total number of supplied keywords as a size upper bound
                 let keyword_len = unsafe { (*keywords).keyword_len } as usize;
-                let hash = unsafe { rb_hash_new_capa(keyword_len.try_into().unwrap()) };
+                let hash = if ec.is_null() {
+                    unsafe { rb_hash_new_capa(keyword_len.try_into().unwrap()) }
+                } else {
+                    unsafe { rb_vm_frame_rest_hash(ec.cast_mut(), keyword_len.try_into().unwrap()) }
+                };
 
                 // Put pairs into the kwrest hash as the mask describes
                 for kwarg_idx in 0..keyword_len {
@@ -8647,7 +8662,8 @@ fn gen_iseq_kw_call(
             }
         }
 
-        let (kwrest, kwrest_type) = if rest_mask == 0 && anon_kwrest {
+        let kwrest_in_frame = unsafe { rb_get_iseq_kwrest_in_frame(iseq) };
+        let (kwrest, kwrest_type) = if rest_mask == 0 && (anon_kwrest || kwrest_in_frame) {
             // In case the kwrest hash should be empty and is anonymous in the callee,
             // we can pass nil instead of allocating. Anonymous kwrest can only be
             // delegated, and nil is the same as an empty hash when delegating.
@@ -8661,7 +8677,12 @@ fn gen_iseq_kw_call(
             let kwargs_start = asm.lea(asm.ctx.sp_opnd(-caller_keyword_len_i32));
             let hash = asm.ccall(
                 build_kw_rest as _,
-                vec![rest_mask.into(), kwargs_start, Opnd::const_ptr(ci_kwarg.cast())]
+                vec![
+                    rest_mask.into(),
+                    kwargs_start,
+                    Opnd::const_ptr(ci_kwarg.cast()),
+                    if kwrest_in_frame { EC } else { Opnd::UImm(0) },
+                ]
             );
             (hash, Type::THash)
         };

@@ -56,6 +56,8 @@
 
 /* Flags of RHash
  *
+ * 0:     RHASH_FRAME_FLAG
+ *            The hash belongs to a frame of the VM stack and is used again after it.
  * 1:     RHASH_PASS_AS_KEYWORDS
  *            The hash is flagged as Ruby 2 keywords hash.
  * 2:     RHASH_PROC_DEFAULT
@@ -1785,6 +1787,40 @@ rb_hash_dup_capa(VALUE hash, size_t capa)
     rb_copy_generic_ivar(ret, hash);
 
     return ret;
+}
+
+/* A hash for the keyword rest parameter of a frame, see vm_frame_rest_hash() */
+VALUE
+rb_hash_frame_new(void)
+{
+    VALUE hash = hash_alloc_capa(rb_cHash, RHASH_AR_TABLE_MAX_SIZE);
+    FL_SET_RAW(hash, RHASH_FRAME_FLAG);
+    return hash;
+}
+
+/* Whether nothing but the pairs has to be copied, and they fit */
+bool
+rb_hash_frame_copyable_p(VALUE hash)
+{
+    return RHASH_AR_TABLE_P(hash) && RBASIC_CLASS(hash) == rb_cHash &&
+        NIL_P(RHASH_IFNONE(hash)) && !FL_TEST_RAW(hash, RHASH_PROC_DEFAULT) &&
+        !RHASH_IDENTHASH_P(hash) && !rb_obj_gen_fields_p(hash);
+}
+
+void
+rb_hash_frame_clear(VALUE frame_hash)
+{
+    RUBY_ASSERT(FL_TEST_RAW(frame_hash, RHASH_FRAME_FLAG));
+    RUBY_ASSERT(RHASH_AR_TABLE_P(frame_hash) && !hash_iterating_p(frame_hash) && !OBJ_FROZEN(frame_hash));
+    ar_clear(frame_hash);
+}
+
+void
+rb_hash_frame_copy(VALUE frame_hash, VALUE hash)
+{
+    if (frame_hash == hash) return;
+    rb_hash_frame_clear(frame_hash);
+    ar_copy(frame_hash, hash);
 }
 
 VALUE

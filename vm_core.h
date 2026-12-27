@@ -519,6 +519,7 @@ struct rb_iseq_param_flags {
     bool use_block: 1;
     bool forwardable: 1;
     bool accepts_no_block: 1;
+    bool rest_in_frame: 1; /* the body only passes its rest parameter on, see iseq_find_rest_uses() */
 };
 STATIC_ASSERT(sizeof_iseq_param_flags, sizeof(struct rb_iseq_param_flags) == sizeof(uint16_t));
 
@@ -644,6 +645,7 @@ struct rb_iseq_constant_body {
     /* Read with iseq_body_iseq_size() and friends. If any size doesn't fit, all of them are
      * in the tail of variable instead. */
     bool sizes_overflowed : 1;
+    bool kwrest_in_frame : 1; // the body only passes its keyword rest parameter on, see iseq_find_rest_uses()
     unsigned int ic_size_packed : ISEQ_IC_SIZE_BITS;
     unsigned int iseq_size_packed : ISEQ_SIZE_BITS;
     unsigned int ivc_size_packed : ISEQ_IVC_SIZE_BITS;
@@ -1495,6 +1497,16 @@ struct rb_execution_context_struct {
         VALUE fields_obj;
     } gen_fields_cache;
 
+    /* The arrays and hashes of rest parameters that do not outlive their frame, by the
+     * depth of the frame, see vm_frame_rest_slot() */
+    struct {
+        struct rb_frame_rest {
+            VALUE array;
+            VALUE hash;
+        } *slots;
+        unsigned int capa;
+    } frame_rest;
+
     /* for GC */
     struct {
         VALUE *stack_start;
@@ -1531,6 +1543,10 @@ void rb_ec_initialize_vm_stack(rb_execution_context_t *ec, VALUE *stack, size_t 
 
 // Clear (set to `NULL`) the vm_stack pointer.
 // @param ec the execution context to update.
+VALUE rb_vm_frame_rest_array(rb_execution_context_t *ec, rb_len_t n, const VALUE *elts);
+VALUE rb_vm_frame_rest_array_dup(rb_execution_context_t *ec, VALUE ary);
+VALUE rb_vm_frame_rest_hash(rb_execution_context_t *ec, int capa);
+void rb_ec_free_frame_rest(rb_execution_context_t *ec);
 void rb_ec_clear_vm_stack(rb_execution_context_t *ec);
 
 // Close an execution context and free related resources that are no longer needed.

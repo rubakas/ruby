@@ -1738,6 +1738,146 @@ iseq_insert_nop_between_end_and_cont(rb_iseq_t *iseq)
     RB_GC_GUARD(catch_table_ary);
 }
 
+/* What an instruction takes off the stack, if it is one of those that arguments are made
+ * of, or -1. */
+static int
+insn_pops_of_argument(const INSN *iobj)
+{
+    switch (INSN_OF(iobj)) {
+      case BIN(putnil): case BIN(putself): case BIN(putobject): case BIN(putspecialobject):
+      case BIN(dupstring): case BIN(dupchilledstring): case BIN(duparray): case BIN(duphash):
+      case BIN(getlocal): case BIN(getblockparam): case BIN(getblockparamproxy):
+      case BIN(getinstancevariable): case BIN(getglobal): case BIN(opt_getconstant_path):
+        return 0;
+      case BIN(splatarray): case BIN(objtostring): case BIN(intern):
+        return 1;
+      case BIN(splatkw): case BIN(anytostring):
+        return 2;
+      case BIN(newarray): case BIN(newhash): case BIN(concatstrings):
+        return FIX2INT(OPERAND_AT(iobj, 0));
+      case BIN(send): {
+        const struct rb_callinfo *ci = (const struct rb_callinfo *)OPERAND_AT(iobj, 0);
+        return vm_ci_argc(ci) + 1 + !!(vm_ci_flag(ci) & VM_CALL_ARGS_BLOCKARG);
+      }
+      default:
+        return -1;
+    }
+}
+
+/* Whether what this instruction reads is only the `**` of a call, or the source of a merge
+ * into another hash. Like insn_passes_rest_p(), for the keyword rest parameter. */
+static bool
+insn_passes_kwrest_p(const INSN *iobj)
+{
+    const LINK_ELEMENT *prev = iobj->link.prev, *link = &iobj->link;
+    int above = 0; /* values on top of the hash */
+
+    while ((link = link->next) != NULL) {
+        if (IS_TRACE(link)) continue;
+        if (!IS_INSN(link)) return false;
+
+        const INSN *next = (const INSN *)link;
+        const int insn = INSN_OF(next);
+        if (insn == BIN(splatkw) && above == 1) continue; /* with the block on top */
+        if (insn == BIN(send) || insn == BIN(invokesuper) || insn == BIN(invokeblock)) {
+            const struct rb_callinfo *ci = (const struct rb_callinfo *)OPERAND_AT(next, 0);
+            const unsigned int flag = vm_ci_flag(ci);
+            if ((flag & VM_CALL_KW_SPLAT) && above == !!(flag & VM_CALL_ARGS_BLOCKARG)) {
+                return !(flag & (VM_CALL_KW_SPLAT_MUT | VM_CALL_TAILCALL | VM_CALL_FORWARDING));
+            }
+            if (above == 0) {
+                /* the latter returns its source when it is to be merged into nil */
+                return vm_ci_mid(ci) == id_core_hash_merge_kwd ||
+                    (vm_ci_mid(ci) == id_core_hash_merge_bang_kwd &&
+                     prev && IS_INSN(prev) && !IS_INSN_ID((INSN *)prev, putnil));
+            }
+        }
+
+        const int pops = insn_pops_of_argument(next);
+        if (pops < 0 || pops > above) return false;
+        above = calc_sp_depth(above, (INSN *)next);
+    }
+    return false;
+}
+
+/* Whether what this instruction reads is only the `*` of a call. Such a call does not
+ * keep the array: the callee gets the elements, or a copy, or passes it on with its own
+ * `*` or `...`, which goes for it as well. */
+static bool
+insn_passes_rest_p(const INSN *iobj)
+{
+    const LINK_ELEMENT *link = iobj->link.next;
+    if (!link || !IS_INSN(link) || !IS_INSN_ID((INSN *)link, splatarray) ||
+        RTEST(OPERAND_AT(link, 0))) return false;
+
+    int above = 0; /* values on top of the array */
+    while ((link = link->next) != NULL) {
+        if (IS_TRACE(link)) continue;
+        if (!IS_INSN(link)) return false;
+
+        const INSN *next = (const INSN *)link;
+        const int insn = INSN_OF(next);
+        if (insn == BIN(send) || insn == BIN(invokesuper) || insn == BIN(invokeblock)) {
+            const struct rb_callinfo *ci = (const struct rb_callinfo *)OPERAND_AT(next, 0);
+            const unsigned int flag = vm_ci_flag(ci);
+            if ((flag & VM_CALL_ARGS_SPLAT) &&
+                above == !!(flag & VM_CALL_KW_SPLAT) + !!(flag & VM_CALL_ARGS_BLOCKARG)) {
+                return !(flag & (VM_CALL_ARGS_SPLAT_MUT | VM_CALL_KWARG | VM_CALL_TAILCALL | VM_CALL_FORWARDING));
+            }
+        }
+
+        const int pops = insn_pops_of_argument(next);
+        if (pops < 0 || pops > above) return false;
+        above = calc_sp_depth(above, (INSN *)next);
+    }
+    return false;
+}
+
+/*
+ * Prove from the instructions of a body that it only passes its rest parameters on, or
+ * does not use them. Its callers then make no array or hash that has to be allocated and
+ * collected for each call (vm_frame_rest_slot()). Any other use, and any doubt, is a no.
+ *
+ * The blocks in a body come here before it does. Code that is compiled later, by eval,
+ * gets to the parameter with a binding, for which the frame gets an array of its own.
+ */
+static void
+iseq_find_rest_uses(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
+{
+    for (LINK_ELEMENT *link = FIRST_ELEMENT(anchor); link; link = link->next) {
+        if (!IS_INSN(link)) continue;
+        const bool set = IS_INSN_ID((INSN *)link, setlocal);
+        if (!set && !IS_INSN_ID((INSN *)link, getlocal)) continue;
+
+        const rb_iseq_t *owner = iseq;
+        for (int level = FIX2INT(OPERAND_AT(link, 1)); level > 0; level--) {
+            owner = ISEQ_PARENT(owner);
+        }
+        const struct rb_iseq_constant_body *body = ISEQ_BODY(owner);
+        const int idx = (int)body->local_table_size - (FIX2INT(OPERAND_AT(link, 0)) - (VM_ENV_DATA_SIZE - 1));
+
+        if (!ISEQ_COMPILE_DATA(owner)) continue;
+
+        if (!set && iseq_param_flags(body).has_rest && idx == (int)iseq_param_rest_start(body) &&
+            !insn_passes_rest_p((INSN *)link)) {
+            ISEQ_COMPILE_DATA(owner)->rest_kept = true;
+        }
+        /* nil stands for no keywords, so it can not be assigned either */
+        if (iseq_param_flags(body).has_kwrest && idx == (int)iseq_param_kw_rest_start(body) &&
+            (set || !insn_passes_kwrest_p((INSN *)link))) {
+            ISEQ_COMPILE_DATA(owner)->kwrest_kept = true;
+        }
+    }
+
+    const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(iseq));
+    if (flags.has_rest && !flags.has_post && !flags.forwardable && !ISEQ_COMPILE_DATA(iseq)->rest_kept) {
+        iseq_param_flags_ptr(ISEQ_BODY(iseq))->rest_in_frame = true;
+    }
+    if (flags.has_kwrest && !flags.forwardable && !ISEQ_COMPILE_DATA(iseq)->kwrest_kept) {
+        ISEQ_BODY(iseq)->kwrest_in_frame = true;
+    }
+}
+
 static int
 iseq_setup_insn(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
 {
@@ -1745,6 +1885,8 @@ iseq_setup_insn(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
         return COMPILE_NG;
 
     /* debugs("[compile step 2] (iseq_array_to_linkedlist)\n"); */
+
+    iseq_find_rest_uses(iseq, anchor);
 
     if (compile_debug > 5)
         dump_disasm_list(FIRST_ELEMENT(anchor));
@@ -14187,7 +14329,8 @@ ibf_dump_iseq_each(struct ibf_dump *dump, const rb_iseq_t *iseq)
         (flags.anon_kwrest      << 11) |
         (flags.use_block        << 12) |
         (flags.forwardable      << 13) |
-        (flags.accepts_no_block << 14);
+        (flags.accepts_no_block << 14) |
+        (flags.rest_in_frame    << 15);
 
 #if IBF_ISEQ_ENABLE_LOCAL_BUFFER
 #  define IBF_BODY_OFFSET(x) (x)
@@ -14227,7 +14370,7 @@ ibf_dump_iseq_each(struct ibf_dump *dump, const rb_iseq_t *iseq)
     ibf_dump_header_field(&header, (VALUE)local_iseq_index + 1);
     ibf_dump_header_optional(&header, (VALUE)mandatory_only_iseq_index + 1);
     ibf_dump_header_field(&header, IBF_BODY_OFFSET(ci_entries_offset));
-    ibf_dump_header_optional(&header, body->accesses_outer_variables);
+    ibf_dump_header_optional(&header, body->accesses_outer_variables | (body->kwrest_in_frame << 1));
     ibf_dump_header_optional(&header, ISEQ_FLIP_CNT(iseq));
     ibf_dump_header_optional(&header, body->local_table_size);
     ibf_dump_header_optional(&header, iseq_body_ivc_size(body));
@@ -14340,7 +14483,7 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
     const int local_iseq_index = (int)ibf_load_small_value_nullable(load, &reading_pos);
     const int mandatory_only_iseq_index = (int)ibf_load_header_optional(load, &reading_pos, &present) - 1;
     const ibf_offset_t ci_entries_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
-    const bool accesses_outer_variables = ibf_load_header_optional(load, &reading_pos, &present);
+    const unsigned int body_bits = (unsigned int)ibf_load_header_optional(load, &reading_pos, &present);
     const rb_snum_t variable_flip_count = (rb_snum_t)ibf_load_header_optional(load, &reading_pos, &present);
     const unsigned int local_table_size = (unsigned int)ibf_load_header_optional(load, &reading_pos, &present);
 
@@ -14430,6 +14573,7 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
     param.flags.use_block = (param_flags >> 12) & 1;
     param.flags.forwardable = (param_flags >> 13) & 1;
     param.flags.accepts_no_block = (param_flags >> 14) & 1;
+    param.flags.rest_in_frame = (param_flags >> 15) & 1;
     param.size = param_size;
     param.lead_num = param_lead_num;
     param.opt_num = param_opt_num;
@@ -14464,7 +14608,8 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
         load_body->is_entries       = NULL;
     }
                                       ibf_load_ci_entries(load, ci_entries_offset, ci_size, &load_body->call_data);
-    load_body->accesses_outer_variables = accesses_outer_variables;
+    load_body->accesses_outer_variables = body_bits & 1;
+    load_body->kwrest_in_frame = (body_bits >> 1) & 1;
                                       ibf_load_ic_entries(load, ic_entries_offset, load_body);
     struct rb_iseq_param_keyword param_keyword = {0};
                                       ibf_load_param_keyword(load, param_keyword_offset, &param_keyword);

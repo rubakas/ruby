@@ -20,6 +20,7 @@ struct ar_table_struct;
 typedef unsigned char ar_hint_t;
 
 enum ruby_rhash_flags {
+    RHASH_FRAME_FLAG = FL_USER0,                                         /* FL 0 */
     RHASH_PASS_AS_KEYWORDS = FL_USER1,                                   /* FL 1 */
     RHASH_PROC_DEFAULT = FL_USER2,                                       /* FL 2 */
     RHASH_ST_TABLE_FLAG = FL_USER3,                                      /* FL 3 */
@@ -118,6 +119,10 @@ RUBY_SYMBOL_EXPORT_END
 VALUE rb_hash_new_with_bulk_insert(rb_len_t argc, const VALUE *argv);
 VALUE rb_hash_merge2(VALUE h1, VALUE h2, bool dup);
 VALUE rb_hash_merge2_bulk(VALUE hash, rb_len_t argc, const VALUE *argv, bool dup);
+VALUE rb_hash_frame_new(void);
+bool rb_hash_frame_copyable_p(VALUE hash);
+void rb_hash_frame_copy(VALUE frame_hash, VALUE hash);
+void rb_hash_frame_clear(VALUE frame_hash);
 VALUE rb_hash_resurrect(VALUE hash);
 int rb_hash_stlike_lookup(VALUE hash, st_data_t key, st_data_t *pval);
 VALUE rb_hash_keys(VALUE hash);

@@ -21,6 +21,8 @@
 
 #define RARRAY_SHARED_FLAG      ELTS_SHARED
 #define RARRAY_SHARED_ROOT_FLAG FL_USER12
+#define RARRAY_FRAME_FLAG       FL_USER11
+#define RARRAY_FRAME_CAPA       6
 #define RARRAY_FAKEARY          FL_USER19
 
 /* array.c */
@@ -28,6 +30,8 @@ VALUE rb_ary_hash_values(rb_len_t len, const VALUE *elements);
 VALUE rb_ary_last(int, const VALUE *, VALUE);
 void rb_ary_set_len(VALUE, rb_len_t);
 void rb_ary_delete_same(VALUE, VALUE);
+VALUE rb_ary_frame_new(void);
+void rb_ary_frame_fill(VALUE ary, rb_len_t n1, const VALUE *elts1, rb_len_t n2, const VALUE *elts2);
 VALUE rb_ary_hidden_new_fill(rb_len_t capa);
 VALUE rb_ary_at(VALUE, VALUE);
 size_t rb_ary_memsize(VALUE);

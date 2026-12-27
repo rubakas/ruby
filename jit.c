@@ -351,6 +351,19 @@ rb_get_iseq_flags_anon_kwrest(const rb_iseq_t *iseq)
 }
 
 bool
+rb_get_iseq_kwrest_in_frame(const rb_iseq_t *iseq)
+{
+    return ISEQ_BODY(iseq)->kwrest_in_frame;
+}
+
+bool
+rb_get_iseq_flags_rest_in_frame(const rb_iseq_t *iseq)
+{
+    const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(iseq));
+    return flags.rest_in_frame && !flags.ruby2_keywords;
+}
+
+bool
 rb_get_iseq_flags_has_rest(const rb_iseq_t *iseq)
 {
     return iseq_param_flags(ISEQ_BODY(iseq)).has_rest;

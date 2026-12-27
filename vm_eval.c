@@ -2080,7 +2080,7 @@ eval_string_with_cref(VALUE self, VALUE src, rb_cref_t *cref, VALUE file, int li
     // the dynamically created eval environment.
     //   Induce an environment escape when using ZJIT for notification.
     // TODO(alan): Add a VM_ENV_FLAG_DIRTY and remove this excess env escape.
-    if (rb_zjit_enabled_p) vm_make_env_object(ec, cfp);
+    if (rb_zjit_enabled_p || vm_frame_rest_in_scope_p(cfp)) vm_make_env_object(ec, cfp);
 
     block.as.captured = *VM_CFP_TO_CAPTURED_BLOCK(cfp);
     block.as.captured.self = self;

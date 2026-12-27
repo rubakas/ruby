@@ -779,6 +779,7 @@ static const rb_box_t * current_box_on_cfp(const rb_execution_context_t *ec, con
 #include "vm_exec.c"
 
 #include "vm_method.c"
+static bool vm_frame_rest_in_scope_p(const rb_control_frame_t *cfp);
 #include "vm_eval.c"
 
 #define PROCDEBUG 0
@@ -1208,6 +1209,69 @@ static void rb_zjit_extract_values_from_stack_map(const rb_execution_context_t *
 
 // child_ep is the on-stack ep of a frame whose prev ep is cfp->ep, or NULL.
 static VALUE
+vm_own_rest(VALUE val)
+{
+    if (RB_TYPE_P(val, T_ARRAY) && FL_TEST_RAW(val, RARRAY_FRAME_FLAG)) return rb_ary_dup(val);
+    if (RB_TYPE_P(val, T_HASH) && FL_TEST_RAW(val, RHASH_FRAME_FLAG)) return rb_hash_dup(val);
+    return val;
+}
+
+/* Give a frame that is on the stack an array and a hash of its own in place of the ones that
+ * are used again after the frame, see vm_frame_rest_slot(). */
+static void
+vm_own_frame_rest(const rb_control_frame_t *cfp, int local_size)
+{
+    const struct rb_iseq_constant_body *body = ISEQ_BODY(CFP_ISEQ(cfp));
+    const struct rb_iseq_param_flags flags = iseq_param_flags(body);
+    VALUE *const locals = (VALUE *)cfp->ep - (local_size - 1 /* specval */);
+
+    if (flags.forwardable) {
+        if (!VM_ENV_LOCAL_P(cfp->ep)) return;
+
+        /* the arguments of the caller, below the locals */
+        const int end = local_size - VM_ENV_DATA_SIZE - body->local_table_size;
+        for (int i = 0; i < end; i++) {
+            VALUE val = vm_own_rest(locals[i]);
+            locals[i] = val;
+        }
+        return;
+    }
+    if (flags.has_rest) {
+        const int i = iseq_param_rest_start(body);
+        VALUE val = vm_own_rest(locals[i]);
+        locals[i] = val;
+    }
+    if (flags.has_kwrest) {
+        const int i = iseq_param_kw_rest_start(body);
+        VALUE val = locals[i];
+        /* No keywords. An anonymous one can only be passed on, for which nil does. */
+        val = NIL_P(val) && body->kwrest_in_frame && !flags.anon_kwrest ? rb_hash_new() : vm_own_rest(val);
+        locals[i] = val;
+    }
+}
+
+/* Whether code in this frame can reach a rest parameter that is not as it seems. An eval
+ * that works on the stack then has to have the env on the heap instead. */
+static bool
+vm_frame_rest_in_scope_p(const rb_control_frame_t *cfp)
+{
+    while (!VM_ENV_ESCAPED_P(cfp->ep)) {
+        if (VM_FRAME_RUBYFRAME_P(cfp)) {
+            const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(CFP_ISEQ(cfp)));
+            if (flags.has_rest || flags.has_kwrest || flags.forwardable) return true;
+        }
+        if (VM_ENV_LOCAL_P(cfp->ep)) break;
+
+        const VALUE *prev_ep = VM_ENV_PREV_EP(cfp->ep);
+        if (VM_ENV_ESCAPED_P(prev_ep)) break;
+        do {
+            cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp);
+        } while (cfp->ep != prev_ep);
+    }
+    return false;
+}
+
+static VALUE
 vm_make_env_each(const rb_execution_context_t * const ec, rb_control_frame_t *const cfp, const VALUE *const child_ep)
 {
     const VALUE * const ep = cfp->ep;
@@ -1291,6 +1355,9 @@ vm_make_env_each(const rb_execution_context_t * const ec, rb_control_frame_t *co
 
     env_size = local_size +
                1 /* envval */;
+
+    // The heap env can outlive the frame, but an array of the frame can not.
+    if (VM_FRAME_RUBYFRAME_P(cfp)) vm_own_frame_rest(cfp, local_size);
 
     // Careful with order in the following sequence. Each allocation can move objects.
     env_body = ALLOC_N(VALUE, env_size);
@@ -4348,6 +4415,35 @@ rb_execution_context_mark_ctx(const struct rb_gc_mark_ctx *ctx, const rb_executi
         }
     }
 
+    /* Keep the arrays that frames use, and let go of the others and what is in them */
+    if (ec->frame_rest.capa > 0) {
+        const rb_control_frame_t *const end_cfp = ec->vm_stack ? RUBY_VM_END_CONTROL_FRAME(ec) : NULL;
+        const size_t depth = end_cfp ? (size_t)(end_cfp - ec->cfp) : 0;
+
+        for (unsigned int i = 0; i < ec->frame_rest.capa; i++) {
+            struct rb_frame_rest *slot = &ec->frame_rest.slots[i];
+            if (!slot->array && !slot->hash) continue;
+
+            /* the frame at a depth was pushed with ec->cfp at the one before it */
+            const rb_control_frame_t *cfp = i < depth ? end_cfp - (i + 1) : NULL;
+            const struct rb_iseq_constant_body *body =
+                cfp && VM_FRAME_RUBYFRAME_P(cfp) ? ISEQ_BODY(CFP_ISEQ(cfp)) : NULL;
+
+            if (slot->array && body && iseq_param_flags(body).rest_in_frame) {
+                rb_gc_mark_ctx(ctx, slot->array);
+            }
+            else {
+                slot->array = 0;
+            }
+            if (slot->hash && body && body->kwrest_in_frame) {
+                rb_gc_mark_ctx(ctx, slot->hash);
+            }
+            else {
+                slot->hash = 0;
+            }
+        }
+    }
+
     /* mark machine stack */
     if (ec->machine.stack_start && ec->machine.stack_end &&
             /* marked for current ec at the first stage of marking */
@@ -4567,6 +4663,15 @@ rb_ec_clear_vm_stack(rb_execution_context_t *ec)
 #endif
 
     rb_ec_set_vm_stack(ec, NULL, 0);
+    rb_ec_free_frame_rest(ec);
+}
+
+void
+rb_ec_free_frame_rest(rb_execution_context_t *ec)
+{
+    SIZED_FREE_N(ec->frame_rest.slots, ec->frame_rest.capa);
+    ec->frame_rest.slots = NULL;
+    ec->frame_rest.capa = 0;
 }
 
 void

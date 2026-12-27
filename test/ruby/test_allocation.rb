@@ -187,7 +187,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_positional_splat_parameter
       check_allocations(<<~RUBY)
-        def self.splat(*x#{block}); end
+        def self.splat(*x#{block}); x; end
 
         check_allocations(1, 0, "splat(1#{block})")
         check_allocations(1, 0, "splat(1, *empty_array#{block})")
@@ -218,9 +218,22 @@ class TestAllocation < Test::Unit::TestCase
       RUBY
     end
 
+    def test_positional_splat_parameter_only_passed_on
+      check_allocations(<<~RUBY)
+        def self.t(x = nil, y = nil#{block}); end
+        def self.pass(*x#{block}); t(*x) end
+
+        check_allocations(1, 0, "pass(1#{block})") # the array of the frame, for the calls below
+        check_allocations(0, 0, "pass(1#{block})")
+        check_allocations(0, 0, "pass(1, 2#{block})")
+        check_allocations(0, 0, "pass(*array1#{block})")
+        check_allocations(0, 0, "pass(1, *array1#{block})")
+      RUBY
+    end
+
     def test_required_and_positional_splat_parameters
       check_allocations(<<~RUBY)
-        def self.req_splat(x, *y#{block}); end
+        def self.req_splat(x, *y#{block}); y; end
 
         check_allocations(1, 0, "req_splat(1#{block})")
         check_allocations(1, 0, "req_splat(1, *nil#{block})")
@@ -310,7 +323,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_keyword_splat_parameter
       check_allocations(<<~RUBY)
-        def self.keyword_splat(**kw#{block}); end
+        def self.keyword_splat(**kw#{block}); kw; end
 
         check_allocations(0, 1, "keyword_splat(a: 2#{block})")
         check_allocations(0, 1, "keyword_splat(*empty_array, a: 2#{block})")
@@ -338,7 +351,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_keyword_and_keyword_splat_parameter
       check_allocations(<<~RUBY)
-        def self.keyword_and_keyword_splat(a: 1, **kw#{block}); end
+        def self.keyword_and_keyword_splat(a: 1, **kw#{block}); kw; end
 
         check_allocations(0, 1, "keyword_and_keyword_splat(a: 2#{block})")
         check_allocations(0, 1, "keyword_and_keyword_splat(*empty_array, a: 2#{block})")
@@ -410,7 +423,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_positional_splat_and_keyword_parameter
       check_allocations(<<~RUBY)
-        def self.splat_and_keyword(*b, a: nil#{block}); end
+        def self.splat_and_keyword(*b, a: nil#{block}); b; end
 
         check_allocations(1, 0, "splat_and_keyword(1, a: 2#{block})")
         check_allocations(1, 0, "splat_and_keyword(1, *empty_array, a: 2#{block})")
@@ -456,7 +469,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_required_and_keyword_splat_parameter
       check_allocations(<<~RUBY)
-        def self.required_and_keyword_splat(b, **kw#{block}); end
+        def self.required_and_keyword_splat(b, **kw#{block}); kw; end
 
         check_allocations(0, 1, "required_and_keyword_splat(1, a: 2#{block})")
         check_allocations(0, 1, "required_and_keyword_splat(1, *empty_array, a: 2#{block})")
@@ -500,7 +513,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_positional_splat_and_keyword_splat_parameter
       check_allocations(<<~RUBY)
-        def self.splat_and_keyword_splat(*b, **kw#{block}); end
+        def self.splat_and_keyword_splat(*b, **kw#{block}); b.size; kw; end
 
         check_allocations(1, 1, "splat_and_keyword_splat(1, a: 2#{block})")
         check_allocations(1, 1, "splat_and_keyword_splat(1, *empty_array, a: 2#{block})")
@@ -549,19 +562,19 @@ class TestAllocation < Test::Unit::TestCase
       check_allocations(<<~RUBY)
         def self.anon_splat(*#{block}); end
 
-        check_allocations(1, 1, "anon_splat(1, a: 2#{block})")
+        check_allocations(1, 1, "anon_splat(1, a: 2#{block})") # and the array of the frame, for the calls below
         check_allocations(1, 1, "anon_splat(1, *empty_array, a: 2#{block})")
-        check_allocations(1, 1, "anon_splat(1, a:2, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat(1, **empty_hash, a: 2#{block})")
+        check_allocations(0, 1, "anon_splat(1, a:2, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat(1, **empty_hash, a: 2#{block})")
 
-        check_allocations(1, 0, "anon_splat(1, **nil#{block})")
-        check_allocations(1, 0, "anon_splat(1, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat(1, **hash1#{block})")
+        check_allocations(0, 0, "anon_splat(1, **nil#{block})")
+        check_allocations(0, 0, "anon_splat(1, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat(1, **hash1#{block})")
         check_allocations(1, 1, "anon_splat(1, *empty_array, **hash1#{block})")
-        check_allocations(1, 1, "anon_splat(1, **hash1, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat(1, **empty_hash, **hash1#{block})")
+        check_allocations(0, 1, "anon_splat(1, **hash1, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat(1, **empty_hash, **hash1#{block})")
 
-        check_allocations(1, 0, "anon_splat(1, *empty_array#{block})")
+        check_allocations(0, 0, "anon_splat(1, *empty_array#{block})")
         check_allocations(1, 0, "anon_splat(1, *empty_array, *empty_array, **empty_hash#{block})")
 
         check_allocations(1, 1, "anon_splat(*array1, a: 2#{block})")
@@ -579,7 +592,7 @@ class TestAllocation < Test::Unit::TestCase
         check_allocations(1, 1, "anon_splat(*array1, *empty_array, **hash1, **empty_hash#{block})")
 
         check_allocations(0, 0, "anon_splat(#{only_block})")
-        check_allocations(1, 1, "anon_splat(a: 2#{block})")
+        check_allocations(0, 1, "anon_splat(a: 2#{block})")
         check_allocations(0, 0, "anon_splat(**empty_hash#{block})")
 
         check_allocations(1, 1, "anon_splat(1, *empty_array, a: 2, **empty_hash#{block})")
@@ -602,19 +615,19 @@ class TestAllocation < Test::Unit::TestCase
       check_allocations(<<~RUBY)
         def self.anon_splat_and_anon_keyword_splat(*, **#{block}); end
 
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, a: 2#{block})")
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, a:2, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, **empty_hash, a: 2#{block})")
+        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, a: 2#{block})") # and the array of the frame, for the calls below
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, a:2, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, **empty_hash, a: 2#{block})")
 
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, **nil#{block})")
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, **empty_hash#{block})")
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, **hash1#{block})")
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, **hash1#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, **hash1, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, **empty_hash, **hash1#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, **nil#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, **empty_hash#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, **hash1#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, **hash1#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, **hash1, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, **empty_hash, **hash1#{block})")
 
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array#{block})")
         check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, *empty_array, **empty_hash#{block})")
 
         check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(*array1, a: 2#{block})")
@@ -632,11 +645,11 @@ class TestAllocation < Test::Unit::TestCase
         check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(*array1, *empty_array, **hash1, **empty_hash#{block})")
 
         check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(#{only_block})")
-        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(a: 2#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(a: 2#{block})")
         check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(**empty_hash#{block})")
 
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, *empty_array, **hash1, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, *empty_array, **hash1, **empty_hash#{block})")
         check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(*array1, **empty_hash, a: 2#{block})")
         check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(*array1, **hash1, **empty_hash#{block})")
         check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(*array1, **nil#{block})")
@@ -654,19 +667,19 @@ class TestAllocation < Test::Unit::TestCase
         def self.t(*, **#{block}); end
         def self.anon_splat_and_anon_keyword_splat(*, **#{block}); t(*, **) end
 
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, a: 2#{block})")
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, a:2, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, **empty_hash, a: 2#{block})")
+        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, a: 2#{block})") # and the array of the frame, for the calls below
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, a:2, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, **empty_hash, a: 2#{block})")
 
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, **nil#{block})")
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, **empty_hash#{block})")
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, **hash1#{block})")
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, **hash1#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, **hash1, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, **empty_hash, **hash1#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, **nil#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, **empty_hash#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, **hash1#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, **hash1#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, **hash1, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, **empty_hash, **hash1#{block})")
 
-        check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array#{block})")
         check_allocations(1, 0, "anon_splat_and_anon_keyword_splat(1, *empty_array, *empty_array, **empty_hash#{block})")
 
         check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(*array1, a: 2#{block})")
@@ -684,11 +697,11 @@ class TestAllocation < Test::Unit::TestCase
         check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(*array1, *empty_array, **hash1, **empty_hash#{block})")
 
         check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(#{only_block})")
-        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(a: 2#{block})")
+        check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(a: 2#{block})")
         check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(**empty_hash#{block})")
 
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2, **empty_hash#{block})")
-        check_allocations(1, 1, "anon_splat_and_anon_keyword_splat(1, *empty_array, **hash1, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, *empty_array, a: 2, **empty_hash#{block})")
+        check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(1, *empty_array, **hash1, **empty_hash#{block})")
         check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(*array1, **empty_hash, a: 2#{block})")
         check_allocations(0, 1, "anon_splat_and_anon_keyword_splat(*array1, **hash1, **empty_hash#{block})")
         check_allocations(0, 0, "anon_splat_and_anon_keyword_splat(*array1, **nil#{block})")
@@ -918,7 +931,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_keyword_parameter_to_keyword_splat_parameter
       check_allocations(<<~RUBY)
-        extend(Module.new{def keyword_to_keyword_splat(**kw) end})
+        extend(Module.new{def keyword_to_keyword_splat(**kw) kw end})
         extend(Module.new{def keyword_to_keyword_splat(a:) super end})
 
         check_allocations(0, 1, "keyword_to_keyword_splat(a: 1)")
@@ -927,7 +940,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_keyword_and_keyword_splat_parameter
       check_allocations(<<~RUBY)
-        extend(Module.new{def keyword_and_keyword_splat(a: 1, **kw) end})
+        extend(Module.new{def keyword_and_keyword_splat(a: 1, **kw) kw end})
         extend(Module.new{def keyword_and_keyword_splat(a: 1, **kw) super end})
 
         check_allocations(0, 2, "keyword_and_keyword_splat(a: 1)")
@@ -936,7 +949,7 @@ class TestAllocation < Test::Unit::TestCase
 
     def test_positional_splat_and_keyword_parameter
       check_allocations(<<~RUBY)
-        extend(Module.new{def splat_and_keyword(*b, a: 1) end})
+        extend(Module.new{def splat_and_keyword(*b, a: 1) b end})
         extend(Module.new{def splat_and_keyword(*b, a: 1) super end})
 
         check_allocations(2, 1, "splat_and_keyword(1, a: 2)")
@@ -970,6 +983,9 @@ class TestAllocation < Test::Unit::TestCase
 
     # Proc anonymous arguments cannot be used directly
     undef_method :test_nested_anonymous_splat_and_anonymous_keyword_splat_parameters
+
+    # Defines more than one method
+    undef_method :test_positional_splat_parameter_only_passed_on
 
     def test_no_array_allocation_with_splat_and_nonstatic_keywords
       @no_munge = true

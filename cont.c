@@ -1340,6 +1340,7 @@ cont_free(void *ptr)
     }
 
     SIZED_FREE_N(cont->saved_vm_stack.ptr, cont->saved_vm_stack.size);
+    rb_ec_free_frame_rest(&cont->saved_ec);
 
     VM_ASSERT(cont->jit_cont != NULL);
     jit_cont_free(cont->jit_cont);
@@ -1537,6 +1538,11 @@ cont_save_thread(rb_context_t *cont, rb_thread_t *th)
     /* saved_ec->machine.stack_end should be NULL */
     /* because it may happen GC afterward */
     sec->machine.stack_end = NULL;
+
+    /* A continuation can go back to the frames of now, so they keep their arrays */
+    MEMZERO(th->ec->frame_rest.slots, struct rb_frame_rest, th->ec->frame_rest.capa);
+    sec->frame_rest.slots = NULL;
+    sec->frame_rest.capa = 0;
 }
 
 static rb_nativethread_lock_t jit_cont_lock;

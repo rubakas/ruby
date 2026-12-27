@@ -2040,6 +2040,14 @@ internal_object_p(VALUE obj)
             return 0;
           case T_OBJECT:
             if (obj == rb_builtin_unset || obj == rb_block_param_proxy) return 1;
+            if (!RBASIC(obj)->klass) break;
+            return 0;
+          case T_ARRAY:
+            if (FL_TEST_RAW(obj, RARRAY_FRAME_FLAG)) return 1;
+            if (!RBASIC(obj)->klass) break;
+            return 0;
+          case T_HASH:
+            if (FL_TEST_RAW(obj, RHASH_FRAME_FLAG)) return 1;
             // fallthrough
           default:
             if (!RBASIC(obj)->klass) break;

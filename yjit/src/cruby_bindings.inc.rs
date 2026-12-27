@@ -756,6 +756,7 @@ pub struct rb_call_data {
     pub ci: *const rb_callinfo,
     pub cc: *const rb_callcache,
 }
+pub const RHASH_FRAME_FLAG: ruby_rhash_flags = 4096;
 pub const RHASH_PASS_AS_KEYWORDS: ruby_rhash_flags = 8192;
 pub const RHASH_PROC_DEFAULT: ruby_rhash_flags = 16384;
 pub const RHASH_ST_TABLE_FLAG: ruby_rhash_flags = 32768;
@@ -1199,6 +1200,16 @@ extern "C" {
         klass: VALUE,
         id: ID,
     ) -> *const rb_callable_method_entry_t;
+    pub fn rb_vm_frame_rest_array(
+        ec: *mut rb_execution_context_t,
+        n: rb_len_t,
+        elts: *const VALUE,
+    ) -> VALUE;
+    pub fn rb_vm_frame_rest_array_dup(ec: *mut rb_execution_context_t, ary: VALUE) -> VALUE;
+    pub fn rb_vm_frame_rest_hash(
+        ec: *mut rb_execution_context_t,
+        capa: ::std::os::raw::c_int,
+    ) -> VALUE;
     pub static mut rb_cRubyVM: VALUE;
     pub static mut rb_mRubyVMFrozenCore: VALUE;
     pub static mut rb_block_param_proxy: VALUE;
@@ -1348,6 +1359,8 @@ extern "C" {
     pub fn rb_get_iseq_flags_has_post(iseq: *const rb_iseq_t) -> bool;
     pub fn rb_get_iseq_flags_has_kwrest(iseq: *const rb_iseq_t) -> bool;
     pub fn rb_get_iseq_flags_anon_kwrest(iseq: *const rb_iseq_t) -> bool;
+    pub fn rb_get_iseq_kwrest_in_frame(iseq: *const rb_iseq_t) -> bool;
+    pub fn rb_get_iseq_flags_rest_in_frame(iseq: *const rb_iseq_t) -> bool;
     pub fn rb_get_iseq_flags_has_rest(iseq: *const rb_iseq_t) -> bool;
     pub fn rb_get_iseq_flags_ruby2_keywords(iseq: *const rb_iseq_t) -> bool;
     pub fn rb_get_iseq_flags_has_block(iseq: *const rb_iseq_t) -> bool;

@@ -1206,7 +1206,8 @@ vm_caller_setup_fwd_args(const rb_execution_context_t *ec, rb_control_frame_t *r
     CALL_INFO site_ci = cd->ci;
     VALUE bh = Qundef;
 
-    RUBY_ASSERT(iseq_param_flags(ISEQ_BODY(ISEQ_LOCAL(CFP_ISEQ(reg_cfp)))).forwardable);
+    const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(ISEQ_LOCAL(CFP_ISEQ(reg_cfp))));
+    RUBY_ASSERT(flags.forwardable);
     CALL_INFO caller_ci = (CALL_INFO)TOPN(0);
 
     unsigned int site_argc = vm_ci_argc(site_ci);
@@ -1238,7 +1239,8 @@ vm_caller_setup_fwd_args(const rb_execution_context_t *ec, rb_control_frame_t *r
     *adjusted_ci = VM_CI_ON_STACK(
             site_mid,
             ((caller_flag & ~(VM_CALL_ARGS_SIMPLE | VM_CALL_FCALL | VM_CALL_SUPER | VM_CALL_TAILCALL)) |
-                (site_flag & (VM_CALL_FCALL | VM_CALL_FORWARDING | VM_CALL_SUPER))),
+                (site_flag & (VM_CALL_FCALL | VM_CALL_FORWARDING | VM_CALL_SUPER)) |
+                (flags.has_rest ? (site_flag & VM_CALL_ZSUPER) : 0)),
             site_argc + caller_argc,
             kw
             );

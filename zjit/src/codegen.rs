@@ -1906,7 +1906,11 @@ fn gen_send_iseq_direct(
     // keep the caller's arguments as part of the callee's extra locals.
     let forwarding = unsafe { rb_get_iseq_flags_forwardable(iseq) };
     // Bake the callinfo as a GC offset since a non-packed (`vm_ci_packed_p`) callinfo is a movable imemo_callinfo.
-    let forwarded_ci = Opnd::Value(unsafe { (*cd).ci }.into());
+    let mut forwarded_ci = unsafe { (*cd).ci };
+    if forwarding && unsafe { rb_get_iseq_flags_has_rest(iseq) } {
+        forwarded_ci = crate::hir::forwarded_rest_ci(forwarded_ci, args.len()).expect("checked when building the arguments");
+    }
+    let forwarded_ci = Opnd::Value(forwarded_ci.into());
 
     // The callee's frame starts at the caller's first argument slot. A forwardable callee keeps
     // the arguments there, below its local table.

@@ -3453,6 +3453,9 @@ vm_callee_setup_arg(rb_execution_context_t *ec, struct rb_calling_info *calling,
     // Called iseq is using ... param
     // def foo(...) # <- iseq for foo will have "forwardable"
     //
+    // So will that for `def foo(*) = super`, which has "has_rest" too. Its `*` local takes
+    // the place of `...`, and vm_call_iseq_fwd_setup() lets only simple calls get here.
+    //
     // We want to set the `...` local to the caller's CI
     //   foo(1, 2) # <- the ci for this should end up as `...`
     //
@@ -3589,6 +3592,54 @@ vm_call_iseq_setup(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct r
     return vm_call_iseq_setup_2(ec, cfp, calling, opt_pc, param_size, local_size);
 }
 
+/* More arguments than this are not left on the VM stack for vm_call_iseq_fwd_setup(),
+ * as passing them on puts them there once more. */
+#define VM_FORWARD_REST_ARGC_MAX 64
+
+/* `def foo(*) = super` is called with keywords, which `*` takes as a Hash. Replace them
+ * with it, as if foo were a `...` method that was called with a Hash. */
+static VALUE
+vm_call_iseq_fwd_rest_kwarg_setup(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling)
+{
+    const struct rb_callinfo *ci = calling->cd->ci;
+    const struct rb_iseq_constant_body *body = def_iseq_body(vm_cc_cme(calling->cc)->def);
+    const struct rb_callinfo_kwarg *kw_arg = vm_ci_kwarg(ci);
+    const int kw_len = kw_arg->keyword_len;
+    const int kw_start = calling->argc - kw_len;
+    VALUE *argv = cfp->sp - calling->argc;
+
+    VALUE hash = rb_hash_new_capa(kw_len);
+    for (int i = 0; i < kw_len; i++) {
+        rb_hash_aset(hash, kw_arg->keywords[i], argv[kw_start + i]);
+    }
+    argv[kw_start] = hash;
+
+    const int argc = kw_start + 1;
+    ci = vm_ci_new_runtime(vm_ci_mid(ci), 0, argc, NULL);
+    CHECK_VM_STACK_OVERFLOW(cfp, 1);
+    argv[argc] = (VALUE)ci;
+
+    return vm_call_iseq_setup_2(ec, cfp, calling, 0, iseq_param_size(body) + argc, body->local_table_size + argc);
+}
+
+/* `def foo(*) = super` is called with a splat, or many arguments. What `*` takes then
+ * differs from what was passed, so create it. Leave it and a CI for `*rest` in the frame,
+ * as if foo were a `...` method that was called with just that splat. */
+static VALUE
+vm_call_iseq_fwd_rest_setup(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling)
+{
+    const struct rb_callinfo *ci = calling->cd->ci;
+    const rb_iseq_t *iseq = def_iseq_ptr(vm_cc_cme(calling->cc)->def);
+    const struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
+    VALUE *argv = cfp->sp - calling->argc;
+
+    CHECK_VM_STACK_OVERFLOW(cfp, body->local_table_size + 1);
+    setup_parameters_complex(ec, iseq, calling, ci, argv, arg_setup_method);
+    argv[1] = (VALUE)vm_ci_new_runtime(vm_ci_mid(ci), VM_CALL_ARGS_SPLAT, 1, NULL);
+
+    return vm_call_iseq_setup_2(ec, cfp, calling, 0, iseq_param_size(body) + 1, body->local_table_size + 1);
+}
+
 static VALUE
 vm_call_iseq_fwd_setup(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling)
 {
@@ -3601,6 +3652,18 @@ vm_call_iseq_fwd_setup(rb_execution_context_t *ec, rb_control_frame_t *cfp, stru
     unsigned int local_size = body->local_table_size;
 
     RUBY_ASSERT(iseq_param_flags(body).forwardable);
+
+    if (iseq_param_flags(body).has_rest) {
+        const unsigned int complex = vm_ci_flag(calling->cd->ci) & (VM_CALL_ARGS_SPLAT | VM_CALL_KWARG | VM_CALL_KW_SPLAT);
+
+        if (complex || calling->kw_splat || vm_ci_argc(calling->cd->ci) > VM_FORWARD_REST_ARGC_MAX) {
+            if (complex == VM_CALL_KWARG && !iseq_param_flags(body).ruby2_keywords &&
+                vm_ci_argc(calling->cd->ci) <= VM_FORWARD_REST_ARGC_MAX) {
+                return vm_call_iseq_fwd_rest_kwarg_setup(ec, cfp, calling);
+            }
+            return vm_call_iseq_fwd_rest_setup(ec, cfp, calling);
+        }
+    }
 
     // Setting up local size and param size
     local_size = local_size + vm_ci_argc(calling->cd->ci);

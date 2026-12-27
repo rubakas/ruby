@@ -378,6 +378,7 @@ make_counters! {
     send_iseq_accepts_no_kwarg,
     send_iseq_materialized_block,
     send_iseq_send_forwarding,
+    send_iseq_forwarding_rest_complex,
     send_iseq_splat_not_array,
     send_iseq_splat_with_kw,
     send_iseq_missing_optional_kw,

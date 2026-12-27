@@ -355,7 +355,8 @@ pub fn iseq_supports_jit_entry(iseq: IseqPtr) -> bool {
 
 /// Index of the local variable that has a rest parameter if any
 pub fn iseq_rest_param_idx(params: &IseqParameters) -> Option<i32> {
-    if params.flags.has_rest() {
+    // `def foo(*) = super` is forwardable, and has a callinfo in place of the array
+    if params.flags.has_rest() && !params.flags.forwardable() {
         Some(params.rest_start())
     } else {
         None

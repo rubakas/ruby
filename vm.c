@@ -4748,6 +4748,24 @@ core_hash_merge(VALUE hash, long argc, const VALUE *argv, bool dup)
     return rb_hash_merge2_bulk(hash, argc, argv, dup);
 }
 
+/* The `*` of a `def foo(*) = super` method, for code that is evaluated with a binding of
+ * it. Its frame has the arguments and a CI instead; see vm_call_iseq_fwd_setup(). */
+static VALUE
+m_core_forwarded_rest(VALUE self)
+{
+    const rb_control_frame_t *cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(GET_EC()->cfp);
+    const VALUE *lep = VM_CF_LEP(cfp);
+    VM_ASSERT(VM_ENV_ESCAPED_P(lep));
+
+    const struct rb_iseq_constant_body *body = ISEQ_BODY(VM_ENV_ENVVAL_PTR(lep)->iseq);
+    const VALUE *ci_local = lep - (VM_ENV_DATA_SIZE - 1) - (body->local_table_size - iseq_param_size(body) + 1);
+    CALL_INFO ci = (CALL_INFO)*ci_local;
+    const VALUE *argv = ci_local - vm_ci_argc(ci);
+
+    if (vm_ci_flag(ci) & VM_CALL_ARGS_SPLAT) return argv[0];
+    return rb_ary_new_from_values(vm_ci_argc(ci), argv);
+}
+
 static VALUE
 m_core_hash_merge_ptr(int argc, VALUE *argv, VALUE recv)
 {
@@ -5013,6 +5031,7 @@ Init_VM(void)
     rb_define_method_id(klass, id_core_undef_method, m_core_undef_method, 2);
     rb_define_method_id(klass, id_core_set_postexe, m_core_set_postexe, 0);
     rb_define_method_id(klass, id_core_iseq_path, m_core_iseq_path, 1);
+    rb_define_method_id(klass, id_core_forwarded_rest, m_core_forwarded_rest, 0);
     rb_define_method_id(klass, id_core_hash_merge_ptr, m_core_hash_merge_ptr, -1);
     rb_define_method_id(klass, id_core_hash_merge_bang_ptr, m_core_hash_merge_bang_ptr, -1);
     rb_define_method_id(klass, id_core_hash_merge_kwd, m_core_hash_merge_kwd, 2);

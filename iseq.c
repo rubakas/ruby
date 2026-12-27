@@ -4516,7 +4516,7 @@ rb_iseq_parameters(const rb_iseq_t *iseq, int is_proc)
     CONST_ID(req, "req");
     CONST_ID(opt, "opt");
 
-    if (flags.forwardable) {
+    if (flags.forwardable && !flags.has_rest) {
         // [[:rest, :*], [:keyrest, :**], [:block, :&]]
         CONST_ID(rest, "rest");
         CONST_ID(keyrest, "keyrest");

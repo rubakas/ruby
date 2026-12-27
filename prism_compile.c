@@ -84,7 +84,11 @@ typedef struct {
 static void
 pm_iseq_add_getlocal(rb_iseq_t *iseq, LINK_ANCHOR *const seq, int line, int node_id, int idx, int level)
 {
-    if (iseq_local_block_param_p(iseq, idx, level)) {
+    if (iseq_forwarded_rest_p(iseq, idx, level)) {
+        ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_body(iseq, line, node_id, BIN(putspecialobject), 1, INT2FIX(VM_SPECIAL_OBJECT_VMCORE)));
+        ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_send(iseq, line, node_id, id_core_forwarded_rest, INT2FIX(0), NULL, INT2FIX(0), NULL));
+    }
+    else if (iseq_local_block_param_p(iseq, idx, level)) {
         ADD_ELEM(seq, (LINK_ELEMENT *) new_insn_body(iseq, line, node_id, BIN(getblockparam), 2, INT2FIX((idx) + VM_ENV_DATA_SIZE - 1), INT2FIX(level)));
     }
     else {
@@ -6367,6 +6371,53 @@ pm_compile_constant_path_operator_write_node(rb_iseq_t *iseq, const pm_constant_
     PUSH_INSN1(ret, location, setconstant, name);
 }
 
+/** What the body of a method does with its anonymous `*`. */
+typedef struct {
+    /** Whether there is a `super` that passes it on. */
+    bool super;
+
+    /** Whether there may be anything that needs the array. */
+    bool read;
+} pm_rest_uses_t;
+
+static pm_visit_result_t
+pm_rest_uses_visit(const pm_node_t *node, void *data)
+{
+    pm_rest_uses_t *uses = data;
+
+    switch (PM_NODE_TYPE(node)) {
+      case PM_FORWARDING_SUPER_NODE:
+        uses->super = true;
+        break;
+      case PM_SPLAT_NODE:
+        if (((const pm_splat_node_t *) node)->expression == NULL) uses->read = true;
+        break;
+      default:
+        break;
+    }
+
+    return uses->read ? PM_VISIT_STOP : PM_VISIT_DESCEND;
+}
+
+/**
+ * Whether this is a method such as `def foo(*) = super`, that takes nothing but
+ * an anonymous `*`, and only passes it on with `super`. It does not need the
+ * array, so it can be forwardable, like `def foo(...) = super`.
+ */
+static bool
+pm_forward_rest_p(const rb_iseq_t *iseq, const pm_scope_node_t *scope_node, const pm_parameters_node_t *parameters_node)
+{
+    if (ISEQ_BODY(iseq)->type != ISEQ_TYPE_METHOD || !parameters_node || !scope_node->body) return false;
+
+    const struct rb_iseq_param_flags flags = iseq_param_flags(ISEQ_BODY(iseq));
+    if (!flags.anon_rest || flags.forwardable || iseq_param_size(ISEQ_BODY(iseq)) != 1) return false;
+    if (parameters_node->keyword_rest || parameters_node->block) return false;
+
+    pm_rest_uses_t uses = { 0 };
+    pm_visit_node(scope_node->body, pm_rest_uses_visit, &uses);
+    return uses.super && !uses.read;
+}
+
 /**
  * Compile a scope node, which is a special kind of node that represents a new
  * lexical scope, attached to a node in the AST.
@@ -7045,7 +7096,11 @@ pm_compile_scope_node(rb_iseq_t *iseq, pm_scope_node_t *scope_node, const pm_nod
     scope_node->index_lookup_table = index_lookup_table;
     iseq_calc_param_size(iseq);
 
-    if (iseq_param_flags(ISEQ_BODY(iseq)).forwardable) {
+    if (pm_forward_rest_p(iseq, scope_node, parameters_node)) {
+        // The `*` local takes the place of `...`, and is counted already.
+        rb_iseq_param_unpack(ISEQ_BODY(iseq))->flags.forwardable = true;
+    }
+    else if (iseq_param_flags(ISEQ_BODY(iseq)).forwardable) {
         // We're treating `...` as a parameter so that frame
         // pushing won't clobber it.
         rb_iseq_param_unpack(ISEQ_BODY(iseq))->size += 1;
@@ -8277,8 +8332,17 @@ pm_compile_forwarding_super_node(rb_iseq_t *iseq, const pm_forwarding_super_node
 
     if (flags.forwardable) {
         flag |= VM_CALL_FORWARDING;
-        pm_local_index_t mult_local = pm_lookup_local_index(iseq, scope_node, PM_CONSTANT_DOT3, 0);
-        PUSH_GETLOCAL(ret, *location, mult_local.index, mult_local.level);
+
+        if (flags.has_rest) {
+            // def foo(*) = super
+            int idx = local_body->local_table_size - iseq_param_rest_start(local_body);
+            PUSH_INSN2(ret, *location, getlocal, INT2FIX(idx + VM_ENV_DATA_SIZE - 1), INT2FIX(depth));
+            if (depth > 0) access_outer_variables(iseq, depth, iseq_lvar_id(iseq, idx, depth));
+        }
+        else {
+            pm_local_index_t mult_local = pm_lookup_local_index(iseq, scope_node, PM_CONSTANT_DOT3, 0);
+            PUSH_GETLOCAL(ret, *location, mult_local.index, mult_local.level);
+        }
 
         const struct rb_callinfo *callinfo = new_callinfo(iseq, 0, 0, flag, NULL, block != NULL);
         PUSH_INSN2(ret, *location, invokesuperforward, callinfo, block);

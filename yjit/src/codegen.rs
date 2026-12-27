@@ -7639,7 +7639,9 @@ fn gen_send_iseq(
     let has_kwrest = unsafe { get_iseq_flags_has_kwrest(iseq) };
     let doing_kw_call = unsafe { get_iseq_flags_has_kw(iseq) } || has_kwrest;
     let supplying_kws = unsafe { vm_ci_flag(ci) & VM_CALL_KWARG } != 0;
-    let iseq_has_rest = unsafe { get_iseq_flags_has_rest(iseq) };
+    // `def foo(*) = super` is forwardable too, and has a callinfo in place of the array
+    let forwarding_rest = unsafe { rb_get_iseq_flags_forwardable(iseq) && get_iseq_flags_has_rest(iseq) };
+    let iseq_has_rest = unsafe { get_iseq_flags_has_rest(iseq) } && !forwarding_rest;
     let iseq_has_block_param = unsafe { get_iseq_flags_has_block(iseq) };
     let arg_setup_block = captured_opnd.is_some(); // arg_setup_type: arg_setup_block (invokeblock)
 
@@ -7695,7 +7697,8 @@ fn gen_send_iseq(
     exit_if_has_rest_and_captured(jit, asm, iseq_has_rest, captured_opnd)?;
     exit_if_has_kwrest_and_captured(jit, asm, has_kwrest, captured_opnd)?;
     exit_if_has_rest_and_supplying_kws(jit, asm, iseq_has_rest, supplying_kws)?;
-    exit_if_supplying_kw_and_has_no_kw(jit, asm, supplying_kws, doing_kw_call)?;
+    // A forwardable callee takes the keywords as they are, along with the callinfo
+    exit_if_supplying_kw_and_has_no_kw(jit, asm, supplying_kws && !forwarding, doing_kw_call)?;
     exit_if_supplying_kws_and_accept_no_kwargs(jit, asm, supplying_kws, iseq)?;
     exit_if_doing_kw_and_splat(jit, asm, doing_kw_call, flags)?;
     if !forwarding {
@@ -7706,6 +7709,37 @@ fn gen_send_iseq(
     if forwarding && flags & VM_CALL_OPT_SEND != 0 && flags & VM_CALL_FORWARDING == 0 {
         gen_counter_incr(jit, asm, Counter::send_iseq_send_forwarding);
         return None;
+    }
+    // What `*` takes can differ from what was passed. See vm_call_iseq_fwd_setup().
+    let mut forwarded_ci = ci;
+    let forwarding_rest_splat = forwarding_rest && flags & VM_CALL_ARGS_SPLAT != 0;
+    let forwarding_rest_kwarg = forwarding_rest && supplying_kws;
+    if forwarding_rest {
+        extern "C" {
+            fn rb_jit_packed_ci(mid: ID, flag: u32, argc: u32) -> *const rb_callinfo;
+        }
+        let mid = unsafe { vm_ci_mid(ci) };
+        let supported = match flags & (VM_CALL_ARGS_SPLAT | VM_CALL_KWARG | VM_CALL_KW_SPLAT) {
+            0 => true,
+            // Just a splat. Pass the array on, unless it has keywords. The callinfo must not say
+            // that the array can be changed, because the callee can pass it on more than once.
+            VM_CALL_ARGS_SPLAT if argc == 1 => {
+                let array = jit.peek_at_stack(&asm.ctx, splat_pos as isize);
+                forwarded_ci = unsafe { rb_jit_packed_ci(mid, VM_CALL_ARGS_SPLAT, 1) };
+                !forwarded_ci.is_null() &&
+                    unsafe { RB_TYPE_P(array, RUBY_T_ARRAY) && rb_jit_ruby2_keywords_splat_p(array) == 0 }
+            }
+            // Keywords become a Hash
+            VM_CALL_KWARG if !unsafe { rb_get_iseq_flags_ruby2_keywords(iseq) } => {
+                forwarded_ci = unsafe { rb_jit_packed_ci(mid, 0, (argc - kw_arg_num + 1) as u32) };
+                !forwarded_ci.is_null()
+            }
+            _ => false,
+        };
+        if !supported {
+            gen_counter_incr(jit, asm, Counter::send_iseq_forwarding_rest_complex);
+            return None;
+        }
     }
     let block_arg_type = exit_if_unsupported_block_arg_type(jit, asm, block_arg)?;
 
@@ -7954,6 +7988,15 @@ fn gen_send_iseq(
         handle_opt_send_shift_stack(asm, argc);
     }
 
+    if forwarding_rest_splat {
+        let array_opnd = asm.stack_opnd(splat_pos);
+        guard_object_is_array(asm, array_opnd, array_opnd.into(), Counter::guard_send_splat_not_array);
+        asm_comment!(asm, "guard no ruby2_keywords hash in splat");
+        let bad_splat = asm.ccall(rb_jit_ruby2_keywords_splat_p as _, vec![asm.stack_opnd(splat_pos)]);
+        asm.cmp(bad_splat, 0.into());
+        asm.jnz(Target::side_exit(Counter::guard_send_splatarray_last_ruby2_keywords));
+    }
+
     if iseq_has_rest && splat_call {
         // Insert length guard for a call to copy_splat_args_for_rest_callee()
         // that will come later. We will have made changes to
@@ -8022,7 +8065,7 @@ fn gen_send_iseq(
                 gen_counter_incr(jit, asm, Counter::send_iseq_clobbering_block_arg);
                 return None;
             }
-            if iseq_has_rest || has_kwrest {
+            if iseq_has_rest || has_kwrest || forwarding_rest_kwarg {
                 // The proc would be stored above the current stack top, where GC can't see it
                 gen_counter_incr(jit, asm, Counter::send_iseq_block_arg_gc_unsafe);
                 return None;
@@ -8062,6 +8105,20 @@ fn gen_send_iseq(
     //       extracting from the splat array above.
     if flags & VM_CALL_OPT_SEND != 0 {
         handle_opt_send_shift_stack(asm, argc);
+    }
+
+    if forwarding_rest_kwarg {
+        // We are going to allocate so setting pc and sp.
+        jit_save_pc(jit, asm);
+        gen_save_sp(asm);
+
+        asm_comment!(asm, "build_kwhash");
+        let sp = asm.lea(asm.ctx.sp_opnd(0));
+        let hash = asm.ccall(build_kwhash as *const u8, vec![VALUE(ci as usize).into(), sp]);
+        asm.stack_pop(kw_arg_num as usize);
+        let hash_opnd = asm.stack_push(Type::CHash);
+        asm.mov(hash_opnd, hash);
+        argc -= kw_arg_num - 1;
     }
 
     if iseq_has_rest {
@@ -8271,7 +8328,7 @@ fn gen_send_iseq(
         asm_comment!(asm, "put call info for forwarding");
         let ci_opnd = asm.stack_opnd(-1);
         asm.ctx.dealloc_reg(ci_opnd.reg_opnd());
-        asm.mov(ci_opnd, VALUE(ci as usize).into());
+        asm.mov(ci_opnd, VALUE(forwarded_ci as usize).into());
 
         // Nil-initialize other locals which are above the CI
         nil_fill("nil-initialize locals", 1..num_locals, asm);
